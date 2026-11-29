@@ -6,15 +6,6 @@ use pyo3::exceptions::PyTypeError;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyAny, PyBool, PyBytes, PyIterator, PyList, PyString, PyTuple};
 
-/// Ordered header or trailer fields that behave like a tuple of
-/// `(name, value)` byte pairs.
-///
-/// Parsed fields stay in one Rust buffer until Python reads them: `get()` and
-/// `get_all()` look up names without building the pairs, and iteration,
-/// indexing, and comparison build them once. Construct one as
-/// `Headers(fields=None)` from `(name, value)` pairs to reuse fields across
-/// sends without converting or checking them again; it compares equal to a
-/// tuple of the same byte pairs.
 #[pyclass(name = "Headers", module = "h11r", frozen, sequence)]
 pub(super) struct PyHeaders {
     fields: core::Headers,
@@ -56,16 +47,6 @@ impl PyHeaders {
         })
     }
 
-    /// Return the first value of the field named `name`, or `default`.
-    ///
-    /// Field names match case-insensitively.
-    ///
-    /// Args:
-    ///     name (str | bytes | bytearray | memoryview): The field name.
-    ///     default (object): The result when no field matches.
-    ///
-    /// Returns:
-    ///     value (bytes | object): The first matching value, or `default`.
     #[pyo3(signature = (name, default = None))]
     fn get(
         &self,
@@ -79,15 +60,6 @@ impl PyHeaders {
         })
     }
 
-    /// Return the values of every field named `name`, in order.
-    ///
-    /// Field names match case-insensitively.
-    ///
-    /// Args:
-    ///     name (str | bytes | bytearray | memoryview): The field name.
-    ///
-    /// Returns:
-    ///     values (tuple[bytes, ...]): The matching values.
     fn get_all<'py>(
         &self,
         py: Python<'py>,
@@ -108,11 +80,6 @@ impl PyHeaders {
         self.fields.len()
     }
 
-    /// Return the index of the first `(name, value)` pair equal to `pair`,
-    /// searching `[start:stop]` as `tuple.index()` does.
-    ///
-    /// Raises:
-    ///     ValueError: If no pair is equal to `pair`.
     #[pyo3(signature = (pair, *bounds))]
     fn index(
         &self,
@@ -130,7 +97,6 @@ impl PyHeaders {
             .map(Bound::unbind)
     }
 
-    /// Return how many `(name, value)` pairs are equal to `pair`.
     fn count(&self, py: Python<'_>, pair: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
         self.items(py)?
             .call_method1("count", (pair,))

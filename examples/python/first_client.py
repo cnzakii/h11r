@@ -6,6 +6,7 @@ import h11r
 
 
 def main() -> None:
+    # --8<-- [start:request]
     client = h11r.Connection(h11r.Role.CLIENT)
 
     # h11r updates the client state and returns bytes for a transport to write.
@@ -18,7 +19,9 @@ def main() -> None:
 
     print("client would send:")
     print(request_bytes.decode("ascii"), end="")
+    # --8<-- [end:request]
 
+    # --8<-- [start:response]
     # A real client would read these bytes from its socket or async stream.
     response_bytes = (
         b"HTTP/1.1 200 OK\r\n"
@@ -28,7 +31,9 @@ def main() -> None:
         b"Hello from h11r!\n"
     )
     client.receive_data(response_bytes)
+    # --8<-- [end:response]
 
+    # --8<-- [start:events]
     status_code = None
     response_body = bytearray()
 
@@ -44,6 +49,7 @@ def main() -> None:
                 break
 
     print(f"client received {status_code} with {bytes(response_body)!r}")
+    # --8<-- [end:events]
 
 
 if __name__ == "__main__":

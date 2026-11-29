@@ -18,6 +18,7 @@ from collections.abc import Iterable, Iterator
 import h11r
 
 
+# --8<-- [start:upload_wire]
 def upload_wire(
     connection: h11r.Connection,
     chunks: Iterable[bytes],
@@ -41,8 +42,10 @@ def upload_wire(
         yield connection.send_data(chunk)
 
     yield connection.end_of_message([("Example-Checksum", checksum.hexdigest())])
+    # --8<-- [end:upload_wire]
 
 
+# --8<-- [start:available_events]
 def available_events(connection: h11r.Connection) -> Iterator[object]:
     """Yield buffered events without performing transport I/O."""
     while True:
@@ -52,6 +55,7 @@ def available_events(connection: h11r.Connection) -> Iterator[object]:
         if event is h11r.ReceiveStatus.PAUSED:
             raise RuntimeError("HTTP parsing paused before the upload completed")
         yield event
+    # --8<-- [end:available_events]
 
 
 def main() -> None:
@@ -65,6 +69,7 @@ def main() -> None:
     # service. Neither h11r connection needs one combined body object.
     body_chunks = (b"first piece\n", b"second piece\n", b"last piece\n")
 
+    # --8<-- [start:server]
     for wire_bytes in upload_wire(client, body_chunks):
         # A real transport may split or combine these writes differently. Event
         # handling must therefore depend on h11r events, not write boundaries.
@@ -88,10 +93,12 @@ def main() -> None:
                 raise ConnectionError("client closed before finishing the upload")
             else:
                 raise RuntimeError(f"unexpected upload event: {event!r}")
+    # --8<-- [end:server]
 
     if not upload_complete:
         raise RuntimeError("upload ended without EndOfMessage")
 
+    # --8<-- [start:response]
     # Send a complete response so both state machines can be reused. A 204
     # response has no message body, so only the head and boundary are emitted.
     response_wire = server.send_response(204, reason="No Content")
@@ -110,6 +117,7 @@ def main() -> None:
 
     client.start_next_cycle()
     server.start_next_cycle()
+    # --8<-- [end:response]
 
 
 if __name__ == "__main__":

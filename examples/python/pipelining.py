@@ -74,6 +74,7 @@ def main() -> None:
     server = h11r.Connection(h11r.Role.SERVER)
 
     try:
+        # --8<-- [start:pipeline]
         # One transport write can contain multiple HTTP messages. A server must
         # therefore treat socket reads and protocol events as separate concepts.
         client_socket.sendall(
@@ -83,7 +84,9 @@ def main() -> None:
 
         first = receive_request(server, server_socket)
         print(f"server is handling {first.target.decode()}")
+        # --8<-- [end:pipeline]
 
+        # --8<-- [start:paused]
         # Request two is already inside h11r's receive buffer. h11r returns
         # PAUSED instead of exposing it early, protecting response ordering.
         boundary = server.next_event()
@@ -91,7 +94,9 @@ def main() -> None:
             raise RuntimeError(f"expected the pipeline boundary, got {boundary!r}")
 
         send_text_response(server, server_socket, "response one")
+        # --8<-- [end:paused]
 
+        # --8<-- [start:next_cycle]
         # start_next_cycle() is the deliberate point where the application says
         # response one is complete and request two may become active.
         server.start_next_cycle()
@@ -101,6 +106,7 @@ def main() -> None:
 
         server.start_next_cycle()
         print("both pipelined responses were sent in request order")
+        # --8<-- [end:next_cycle]
     finally:
         client_socket.close()
         server_socket.close()

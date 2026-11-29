@@ -1,9 +1,15 @@
 name: Release
 
 on:
+  # Build and test every wheel when a change could break one, before a tag
+  # finds out; release pull requests change the version, so they build too.
   pull_request:
     paths:
       - ".github/workflows/release.yml"
+      - "Cargo.lock"
+      - "Cargo.toml"
+      - "crates/h11r-python/Cargo.toml"
+      - "crates/h11r-python/pyproject.toml"
   push:
     tags: ["v*"]
 
@@ -21,12 +27,14 @@ jobs:
   validate:
     name: Validate release
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     outputs:
       maturin-version: ${{ steps.maturin.outputs.version }}
       version: ${{ steps.version.outputs.version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: false
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
@@ -35,7 +43,7 @@ jobs:
         with:
           toolchain: stable
           components: rustfmt, clippy
-      - name: Verify tag and package version
+      - name: Match the tag to the package version on main
         if: github.event_name == 'push'
         id: version
         env:
@@ -44,7 +52,8 @@ jobs:
           version="$(awk -F '"' '/^version = "/ { print $2; exit }' Cargo.toml)"
           test -n "$version"
           test "$RELEASE_TAG" = "v$version"
-          grep -Fq "## [$version] - " CHANGELOG.md
+          python3 .github/scripts/release_notes.py "$version" > /dev/null
+          git merge-base --is-ancestor HEAD origin/main
           echo "version=$version" >> "$GITHUB_OUTPUT"
       - run: uv sync --locked
       - name: Read locked maturin version
@@ -61,9 +70,11 @@ jobs:
     name: Wheel (${{ matrix.platform }}, ${{ matrix.abi-profile }})
     needs: validate
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
+        # 64-bit only: 32-bit (i686, win32) wheels are not built.
         platform:
           - manylinux-x86_64
           - manylinux-aarch64
@@ -118,7 +129,7 @@ jobs:
             interpreter-name: python3.14t
             wheel-tag: cp314-cp314t
           # The abi3t wheel is also the preferred wheel on GIL-enabled
-          # CPython 3.15+, so it is smoke-tested on both builds.
+          # CPython 3.15+, so it is tested on both builds.
           - abi-profile: abi3t
             python-version: "3.15t"
             pypa-interpreter: /opt/python/cp315-cp315t/bin/python
@@ -165,12 +176,13 @@ jobs:
             *) echo "unexpected wheel tag: $wheel" >&2; exit 1 ;;
           esac
           echo "path=$wheel" >> "$GITHUB_OUTPUT"
-      - name: Smoke-test wheel
+      # The test suite runs against the installed wheel, outside the source
+      # tree, on every interpreter the wheel targets.
+      - name: Test the wheel
         shell: bash
-        working-directory: crates/h11r-python
         env:
           PLATFORM: ${{ matrix.platform }}
-          WHEEL: ${{ steps.wheel.outputs.path }}
+          WHEEL: crates/h11r-python/${{ steps.wheel.outputs.path }}
           FREE_THREADED: ${{ matrix.abi-profile != 'abi3' }}
           BUILD_PYTHON: ${{ steps.build-python.outputs.python-path }}
           GIL_PYTHON: ${{ steps.gil-python.outputs.python-path }}
@@ -178,23 +190,28 @@ jobs:
           GIL_PYPA_INTERPRETER: ${{ matrix.gil-pypa-interpreter }}
         run: |
           check() {
-            "$@" -m pip install "$wheel"
-            "$@" -c "import h11r"
+            "$@" -m pip install --upgrade pip
+            "$@" -m pip install "$wheel" --group "$project/pyproject.toml:test"
+            "$@" -m pytest "$project/crates/h11r-python/tests"
           }
           case "$PLATFORM" in
             musllinux-*)
               # The host Python links against glibc, so musl wheels are
-              # installed into the matching pypa musllinux image.
-              docker run --detach --name smoke --volume "$PWD/dist:/dist:ro" \
+              # tested in the matching pypa musllinux image.
+              docker run --detach --name test --volume "$PWD:/work" --workdir /tmp \
                 "quay.io/pypa/musllinux_1_2_$(uname -m)" sleep infinity
-              wheel="/dist/$(basename "$WHEEL")"
-              python=(docker exec smoke "$PYPA_INTERPRETER")
-              gil_python=(docker exec smoke "$GIL_PYPA_INTERPRETER")
+              project=/work
+              wheel="/work/$WHEEL"
+              python=(docker exec test "$PYPA_INTERPRETER")
+              gil_python=(docker exec test "$GIL_PYPA_INTERPRETER")
               ;;
             *)
-              wheel="$WHEEL"
+              # Git Bash's pwd -W gives Windows Python a path it can open.
+              project="$(pwd -W 2>/dev/null || pwd)"
+              wheel="$project/$WHEEL"
               python=("$BUILD_PYTHON")
               gil_python=("$GIL_PYTHON")
+              cd "$RUNNER_TEMP"
               ;;
           esac
           check "${python[@]}"
@@ -214,6 +231,7 @@ jobs:
     name: Source distribution
     needs: validate
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -246,6 +264,7 @@ jobs:
     if: github.event_name == 'push'
     needs: [validate, wheels, sdist]
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     environment: release
     permissions:
       contents: read
@@ -265,6 +284,7 @@ jobs:
     if: github.event_name == 'push'
     needs: [validate, wheels, sdist]
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     environment: release
     permissions:
       contents: read
@@ -306,11 +326,24 @@ jobs:
     if: github.event_name == 'push'
     needs: [publish-pypi, publish-crate]
     runs-on: ubuntu-24.04
+    timeout-minutes: 5
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The version's CHANGELOG section opens the notes; GitHub appends the
+      # generated list of pull requests and their authors.
+      - name: Write the notes from the changelog
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: python3 .github/scripts/release_notes.py "${RELEASE_TAG#v}" > notes.md
       - name: Create GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
           RELEASE_TAG: ${{ github.ref_name }}
-        run: gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes
+        run: |
+          gh release create "$RELEASE_TAG" --verify-tag --title "$RELEASE_TAG" \
+            --notes-file notes.md --generate-notes

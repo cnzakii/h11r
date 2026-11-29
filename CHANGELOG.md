@@ -4,6 +4,12 @@ User-visible changes to h11r are recorded here.
 
 ## [Unreleased]
 
+### Changed
+
+- Python: docstrings now live in the type stubs, so editors such as Pyright
+  and Pylance show them on hover and completion. `help()` on the compiled
+  classes and methods shows their signatures only.
+
 ## [0.4.0] - 2026-11-23
 
 ### Changed

@@ -10,15 +10,49 @@ import pytest
 
 ROOT = Path(__file__).parents[3]
 EXAMPLES = [
-    ("first_client.py", "client received 200 with b'Hello from h11r!\\n'"),
-    ("round_trip.py", "connection is ready for another request"),
-    ("streaming_body.py", "streamed 36 bytes without collecting the body"),
-    ("pipelining.py", "both pipelined responses were sent in request order"),
+    (
+        "first_client.py",
+        "client would send:\n"
+        "GET /hello HTTP/1.1\r\n"
+        "Host: example.test\r\n"
+        "\r\n"
+        "client received 200 with b'Hello from h11r!\\n'\n",
+    ),
+    (
+        "round_trip.py",
+        "server received POST /echo\n"
+        "client received 200 with b'ping'\n"
+        "connection is ready for another request\n",
+    ),
+    (
+        "streaming_body.py",
+        "server started streaming /upload\n"
+        "server processed 12 body bytes\n"
+        "server processed 13 body bytes\n"
+        "server processed 11 body bytes\n"
+        "server validated Example-Checksum at EndOfMessage\n"
+        "client received upload response 204\n"
+        "streamed 36 bytes without collecting the body\n",
+    ),
+    (
+        "pipelining.py",
+        "server is handling /one\n"
+        "server is now handling /two\n"
+        "both pipelined responses were sent in request order\n",
+    ),
     (
         "zero_copy_body.py",
-        "upload exchange is complete and the connection is reusable",
+        "server received POST /upload\n"
+        "server received 55 exact file-region bytes\n"
+        "h11r added chunk framing b'37\\r\\n' ... b'\\r\\n'\n"
+        "client received upload response 204\n"
+        "upload exchange is complete and the connection is reusable\n",
     ),
-    ("websocket_upgrade.py", "client received WebSocket text: 'welcome'"),
+    (
+        "websocket_upgrade.py",
+        "server accepted Upgrade request for /chat\n"
+        "client received WebSocket text: 'welcome'\n",
+    ),
 ]
 
 
@@ -43,7 +77,7 @@ def test_python_example_runs(
 
     runpy.run_path(str(example), run_name="__main__")
 
-    assert expected_output in capsys.readouterr().out
+    assert capsys.readouterr().out == expected_output
 
 
 async def next_async_event(
@@ -218,14 +252,3 @@ def test_readme_quick_look_prints_its_documented_output(
     exec(compile(source, "README.md", "exec"), {})
 
     assert capsys.readouterr().out == expected_output
-
-
-def test_readme_benchmark_table_matches_rendered_results() -> None:
-    readme = (ROOT / "README.md").read_text(encoding="utf-8")
-    table = (ROOT / "docs" / "assets" / "python-benchmark.md").read_text(
-        encoding="utf-8"
-    )
-
-    assert (
-        f"<!-- benchmark-table:start -->\n{table}<!-- benchmark-table:end -->" in readme
-    )

@@ -1,17 +1,17 @@
 .DEFAULT_GOAL := check
 
-.PHONY: check lint test-rust test-python fuzz docs-benchmark docs-prepare docs docs-serve coverage
+# shortcut: rustc's bundled llvm-strip leaves __LINKEDIT misaligned, and macOS 27
+# dyld refuses to load such a library built with the macOS 27 SDK; local builds
+# skip stripping. Remove once stable Rust ships LLVM commit 18c1cbce.
+export CARGO_PROFILE_RELEASE_STRIP := false
+
+.PHONY: check lint test-rust test-python fuzz docs docs-serve coverage
 
 check: lint test-rust test-python docs
 
+# The hooks in .pre-commit-config.yaml are the one definition of lint.
 lint:
-	cargo fmt --all -- --check
-	cargo fmt --manifest-path fuzz/Cargo.toml -- --check
-	cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
-	cargo clippy --manifest-path fuzz/Cargo.toml --bins --locked -- -D warnings
-	uv run --locked ruff check .
-	uv run --locked ruff format --check .
-	uv run --locked ty check
+	uv run --locked pre-commit run --all-files
 
 test-rust:
 	cargo test --workspace --all-features --locked
@@ -29,31 +29,19 @@ fuzz:
 		cargo +nightly fuzz run --target "$$host" "$$target" -- -runs=100000 -max_len=4096 || exit 1; \
 	done
 
-# Keep the public benchmark summaries derived from the recorded pyperf result.
-docs-benchmark:
-	@! grep -Eq '"(hostname|python_executable)"' docs/assets/python-benchmark.json
-	uv run --locked --group benchmark python \
-		crates/h11r-python/benchmarks/render_results.py \
-		docs/assets/python-benchmark.json \
-		docs/assets/python-latency-memory.json \
-		--table docs/assets/python-benchmark.md \
-		--readme README.md
+# Builds English into site/ and each translation into site/<lang>/. The API
+# reference reads the .pyi stubs, so nothing is compiled.
+docs:
+	uv run --group docs --locked python docs/griffe_private_aliases.py
+	uv run --group docs --locked python docs/build.py --strict
 
-# The API reference merges docstrings from the compiled PyO3 module, so prepare
-# it before a Zensical build.
-docs-prepare: docs-benchmark
-	uv run --project "$(CURDIR)" --directory crates/h11r-python \
-		--group docs --locked maturin develop --release
-
-docs: docs-prepare
-	uv run --group docs --locked python docs/griffe_runtime_docstrings.py
-	uv run --group docs --locked zensical build --strict
-
-docs-serve: docs-prepare
-	uv run --group docs --locked zensical serve
+docs-serve: docs
+	uv run --group docs --locked python -m http.server --directory site 8000
 
 # Use one LLVM environment for Cargo tests and the PyO3 extension build so the
-# Rust report includes both execution paths.
+# Rust report includes both execution paths. The Rust floor is one point below
+# the measured line total, rounded down, as CONTRIBUTING.md says: main measured
+# 99.03%. Python's floor is fail_under in pyproject.toml.
 coverage:
 	set -e; \
 	eval "$$(cargo llvm-cov show-env --sh)"; \
@@ -62,6 +50,8 @@ coverage:
 	uv --directory crates/h11r-python run --locked maturin develop; \
 	uv run --locked coverage run -m pytest; \
 	uv run --locked coverage xml; \
+	uv run --locked coverage report; \
+	cargo llvm-cov report --fail-under-lines 98; \
 	cargo llvm-cov report --lcov --output-path rust.lcov; \
 	awk -F'[:,]' -f .github/scripts/drop-pymethods-lines.awk rust.lcov > rust.lcov.tmp; \
 	mv rust.lcov.tmp rust.lcov

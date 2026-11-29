@@ -2,21 +2,36 @@ version: 2
 updates:
   - package-ecosystem: cargo
     # The fuzz harness has its own Cargo manifest and lockfile.
-    directories:
-      - "/"
-      - "/fuzz"
+    directories: ["/", "/fuzz"]
     schedule:
       interval: monthly
+    # A release must be a week old, so a compromised one is likely pulled first.
+    cooldown:
+      default-days: 7
 
   - package-ecosystem: uv
     directory: "/"
+    versioning-strategy: lockfile-only
     schedule:
       interval: monthly
+    # A release must be a week old, so a compromised one is likely pulled first.
+    cooldown:
+      default-days: 7
+    # One monthly PR for development tools; security updates stay separate.
+    groups:
+      development:
+        patterns: ["*"]
 
   - package-ecosystem: github-actions
     directory: "/"
     schedule:
       interval: monthly
+    # A release must be a week old, so a compromised one is likely pulled first.
+    cooldown:
+      default-days: 7
+    groups:
+      actions:
+        patterns: ["*"]
     ignore:
       # The action has no release tags, so Dependabot cannot update its SHA
       # pin; refresh it by hand. Its `toolchain` input, not its commit,

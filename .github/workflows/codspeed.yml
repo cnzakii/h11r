@@ -3,12 +3,9 @@ name: CodSpeed
 # Runs on every main push so pull requests always have a baseline to compare.
 on:
   pull_request:
-    paths-ignore:
-      - "**.md"
-      - ".github/ISSUE_TEMPLATE/**"
-      - "docs/**"
   push:
     branches: [main]
+  # CodSpeed starts its backtests of earlier commits through manual runs.
   workflow_dispatch:
 
 permissions:
@@ -42,10 +39,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           toolchain: stable
-      - run: uv sync --locked --group benchmark
+      # --all-packages builds the h11r workspace member in release mode.
+      - run: uv sync --locked --no-dev --all-packages --group test --group benchmark
         env:
           UV_PYTHON: ${{ steps.python.outputs.python-path }}
-      - run: uv --directory crates/h11r-python run --no-sync maturin develop --release
       - uses: CodSpeedHQ/action@af75f77f17a054769abefaa42fe8dc2975469b5f # v5.6.3
         with:
           mode: simulation

@@ -18,33 +18,10 @@ use connection::*;
 use events::*;
 use headers::*;
 
-pyo3::create_exception!(
-    h11r,
-    ProtocolError,
-    PyException,
-    "Base HTTP/1 protocol error."
-);
-pyo3::create_exception!(
-    h11r,
-    LocalProtocolError,
-    ProtocolError,
-    "The caller attempted an invalid local HTTP operation."
-);
-pyo3::create_exception!(
-    h11r,
-    RemoteProtocolError,
-    ProtocolError,
-    "The peer sent invalid HTTP or exceeded an inbound limit.\n\n\
-     Attributes:\n    \
-         suggested_status_code (int | None): A suitable HTTP response status, \
-         when one is known."
-);
+pyo3::create_exception!(h11r, ProtocolError, PyException);
+pyo3::create_exception!(h11r, LocalProtocolError, ProtocolError);
+pyo3::create_exception!(h11r, RemoteProtocolError, ProtocolError);
 
-/// An HTTP actor role.
-///
-/// Attributes:
-///     CLIENT (Role): The actor that sends requests and receives responses.
-///     SERVER (Role): The actor that receives requests and sends responses.
 #[pyclass(
     name = "Role",
     module = "h11r",
@@ -69,18 +46,6 @@ impl From<PyRole> for core::Role {
     }
 }
 
-/// An observable HTTP/1 actor lifecycle state.
-///
-/// Attributes:
-///     IDLE (State): No message has started.
-///     SEND_RESPONSE (State): The server can send informational or final responses.
-///     SEND_BODY (State): The actor can send or receive body data and message end.
-///     DONE (State): The actor completed its message for the current cycle.
-///     MIGHT_SWITCH_PROTOCOL (State): The request ended while a switch decision is pending.
-///     SWITCHED_PROTOCOL (State): HTTP processing ended after a successful switch.
-///     MUST_CLOSE (State): The actor completed its message but reuse is forbidden.
-///     CLOSED (State): The actor closed its transport side.
-///     ERROR (State): A protocol error permanently poisoned the actor.
 #[pyclass(
     name = "State",
     module = "h11r",
@@ -118,12 +83,6 @@ impl From<core::State> for PyState {
     }
 }
 
-/// A non-event result returned by `Connection.next_event()`.
-///
-/// Attributes:
-///     NEED_DATA (ReceiveStatus): Supply more peer bytes before polling again.
-///     PAUSED (ReceiveStatus): Complete the active cycle or hand off a switched protocol before
-///         polling HTTP again.
 #[pyclass(
     name = "ReceiveStatus",
     module = "h11r",
@@ -140,7 +99,6 @@ enum PyReceiveStatus {
 
 #[pymethods]
 impl PyRole {
-    /// The member name, such as `"SERVER"`.
     #[getter]
     const fn name(&self) -> &'static str {
         match self {
@@ -152,7 +110,6 @@ impl PyRole {
 
 #[pymethods]
 impl PyState {
-    /// The member name, such as `"DONE"`.
     #[getter]
     const fn name(&self) -> &'static str {
         match self {
@@ -171,7 +128,6 @@ impl PyState {
 
 #[pymethods]
 impl PyReceiveStatus {
-    /// The member name, such as `"NEED_DATA"`.
     #[getter]
     const fn name(&self) -> &'static str {
         match self {

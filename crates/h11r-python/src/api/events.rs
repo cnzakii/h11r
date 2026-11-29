@@ -7,28 +7,12 @@ use pyo3::exceptions::PyValueError;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyAny, PyBool, PyBytes};
 
-/// A request head.
-///
-/// `Connection.next_event()` returns parsed requests. Construct one directly,
-/// for example to compare it with a received event, as
-/// `Request(method, target, headers, *, http_version=None)`.
-///
-/// Attributes:
-///     method (bytes): Case-sensitive method bytes.
-///     target (bytes): Request-target bytes from the HTTP request line. See RFC 9112
-///         Section 3.2.
-///     headers (Headers): Ordered header fields.
-///     http_version (bytes): Peer HTTP version bytes.
 #[pyclass(name = "Request", module = "h11r", frozen, eq, get_all)]
 #[derive(Debug)]
 pub(super) struct PyRequest {
-    /// The case-sensitive request method as bytes.
     method: Py<PyBytes>,
-    /// The request target as bytes.
     target: Py<PyBytes>,
-    /// Ordered header fields.
     headers: Py<PyHeaders>,
-    /// The peer HTTP version as bytes.
     http_version: Py<PyBytes>,
 }
 
@@ -94,17 +78,13 @@ impl PyRequest {
     }
 }
 
-/// The fields shared by informational and final responses.
+// The fields shared by informational and final responses.
 #[pyclass(name = "_ResponseBase", module = "h11r", subclass, frozen, eq, get_all)]
 #[derive(Debug)]
 pub(super) struct PyResponseBase {
-    /// The status code.
     status_code: u16,
-    /// The reason phrase as bytes.
     reason: Py<PyBytes>,
-    /// Ordered header fields.
     headers: Py<PyHeaders>,
-    /// The peer HTTP version as bytes.
     http_version: Py<PyBytes>,
 }
 
@@ -184,16 +164,6 @@ impl PyResponseBase {
     }
 }
 
-/// A non-final `1xx` response head.
-///
-/// Construct one as
-/// `InformationalResponse(status_code, headers=None, *, reason=None, http_version=None)`.
-///
-/// Attributes:
-///     status_code (int): Informational status code.
-///     reason (bytes): Reason-phrase bytes.
-///     headers (Headers): Ordered header fields.
-///     http_version (bytes): Peer HTTP version bytes.
 #[pyclass(
     name = "InformationalResponse",
     module = "h11r",
@@ -219,16 +189,6 @@ impl PyInformationalResponse {
     }
 }
 
-/// A final response head.
-///
-/// Construct one as
-/// `Response(status_code, headers=None, *, reason=None, http_version=None)`.
-///
-/// Attributes:
-///     status_code (int): Final status code.
-///     reason (bytes): Reason-phrase bytes.
-///     headers (Headers): Ordered header fields.
-///     http_version (bytes): Peer HTTP version bytes.
 #[pyclass(
     name = "Response",
     module = "h11r",
@@ -254,24 +214,11 @@ impl PyResponse {
     }
 }
 
-/// A decoded piece of message body.
-///
-/// `chunk_start` and `chunk_end` preserve HTTP chunk boundaries when the peer
-/// used chunked transfer coding. Construct one as
-/// `Data(data, *, chunk_start=False, chunk_end=False)`.
-///
-/// Attributes:
-///     data (bytes): Decoded body bytes.
-///     chunk_start (bool): Whether this data begins an HTTP chunk.
-///     chunk_end (bool): Whether this data ends an HTTP chunk.
 #[pyclass(name = "Data", module = "h11r", frozen, eq, get_all)]
 #[derive(Debug)]
 pub(super) struct PyData {
-    /// The decoded body bytes.
     data: Py<PyBytes>,
-    /// Whether this data begins an HTTP chunk.
     chunk_start: bool,
-    /// Whether this data ends an HTTP chunk.
     chunk_end: bool,
 }
 
@@ -320,17 +267,9 @@ impl PyData {
     }
 }
 
-/// The end of one HTTP message, optionally carrying trailer fields.
-///
-/// `EndOfMessage()` creates an event without trailers. Pass an iterable of
-/// `(name, value)` pairs to construct one with trailers.
-///
-/// Attributes:
-///     trailers (Headers): Ordered trailer fields.
 #[pyclass(name = "EndOfMessage", module = "h11r", frozen, eq, get_all)]
 #[derive(Debug)]
 pub(super) struct PyEndOfMessage {
-    /// Ordered trailer fields.
     trailers: Py<PyHeaders>,
 }
 
@@ -365,7 +304,6 @@ impl PyEndOfMessage {
     }
 }
 
-/// Clean transport EOF from the peer.
 #[pyclass(name = "ConnectionClosed", module = "h11r", frozen, eq)]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(super) struct PyConnectionClosed;

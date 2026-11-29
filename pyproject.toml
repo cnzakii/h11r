@@ -5,12 +5,14 @@ dev = [
     "maturin>=1.16.0,<2.0",
 ]
 lint = [
+    "pre-commit>=4,<5",
     "ruff>=0.17.3,<0.18",
     "ty>=0.0.107,<0.1",
 ]
 test = [
     "coverage>=7.17.3,<8",
     "h11==0.16.0",
+    "httptools==0.9.0",
     "pytest>=9.2.0,<10",
     "wsproto==1.3.2",
 ]
@@ -23,6 +25,7 @@ benchmark = [
 # Public site generation and Python API reference.
 docs = [
     "mkdocstrings-python==2.0.11",
+    "tomli-w==1.2.0",
     "zensical==0.0.68",
 ]
 
@@ -31,6 +34,11 @@ package = false
 
 [tool.uv.workspace]
 members = ["crates/h11r-python"]
+
+[tool.ruff]
+# Documentation pages include example code with `--8<--` snippet lines, which
+# are not Python.
+extend-exclude = ["docs/**/*.md"]
 
 [tool.ruff.lint]
 select = [
@@ -54,6 +62,13 @@ select = [
     "RUF100",
 ]
 
+[tool.ruff.lint.per-file-ignores]
+# Docstrings live in the stubs: the compiled modules carry signatures only.
+"*.pyi" = ["PYI021"]
+# A byte-identical copy of the sister libraries' guard, which supports Python
+# 3.10 and so spells datetime.timezone.utc.
+"crates/h11r-python/benchmarks/environment.py" = ["UP017"]
+
 [tool.ty.src]
 include = ["crates/h11r-python/python", "examples/python"]
 
@@ -68,6 +83,11 @@ source = ["h11r"]
 
 [tool.coverage.report]
 show_missing = true
+precision = 2
+# One point below the measured total, rounded down, as CONTRIBUTING.md says:
+# main measured 100.00% of the Python facade. The Rust floor is in the
+# Makefile's coverage target.
+fail_under = 99
 
 [tool.pytest]
 minversion = "9.0"
