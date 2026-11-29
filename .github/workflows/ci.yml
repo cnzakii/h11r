@@ -4,12 +4,17 @@ on:
   pull_request:
   push:
     branches: [main]
+  workflow_dispatch:
+  # Monthly, to catch new runner images, Python and Rust releases and upstream
+  # changes.
+  schedule:
+    - cron: "0 6 1 * *"
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 env:
@@ -18,36 +23,10 @@ env:
   TY_OUTPUT_FORMAT: github
 
 jobs:
-  changes:
-    name: Classify changes
-    runs-on: ubuntu-24.04
-    outputs:
-      code: ${{ steps.paths.outputs.code }}
-      docs: ${{ steps.paths.outputs.docs }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-      - name: Classify affected checks
-        id: paths
-        env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
-        run: |
-          sh .github/scripts/classify-changes.sh --self-test
-          if [[ "$GITHUB_EVENT_NAME" = pull_request ]]; then
-            range="$BASE_SHA...$GITHUB_SHA"
-          else
-            range="$BASE_SHA..$GITHUB_SHA"
-          fi
-          git diff --name-only "$range" |
-            sh .github/scripts/classify-changes.sh >> "$GITHUB_OUTPUT"
-
   lint:
     name: Lint and static analysis
-    needs: changes
-    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -58,41 +37,30 @@ jobs:
           toolchain: stable
           components: rustfmt, clippy
       - run: uv sync --locked
-      - run: make lint
+      - run: uv run --locked pre-commit run --all-files
 
   rust:
-    name: Rust stable
-    needs: changes
-    if: needs.changes.outputs.code == 'true'
+    name: Rust ${{ matrix.toolchain }}
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        # The latest stable release and the MSRV, rust-version in Cargo.toml.
+        toolchain: [stable, "1.88"]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
-          toolchain: stable
-      - run: make test-rust
-
-  msrv:
-    name: Rust 1.88 (MSRV)
-    needs: changes
-    if: needs.changes.outputs.code == 'true'
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
-        with:
-          toolchain: "1.88"
+          toolchain: ${{ matrix.toolchain }}
       - run: make test-rust
 
   fuzz:
     name: Fuzz smoke
-    needs: changes
-    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -105,29 +73,22 @@ jobs:
           tool: cargo-fuzz@0.13.1
       - run: make fuzz
 
-  python:
-    name: Python ${{ matrix.python-version }} on ${{ matrix.os }}
-    needs: changes
-    if: needs.changes.outputs.code == 'true'
+  test:
+    # Without a version, uv uses .python-version.
+    name: Python ${{ matrix.python-version || 'dev' }} on ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-24.04]
         python-version: ["3.11", "3.12", "3.13", "3.14", "3.14t", "3.15", "3.15t"]
         include:
-          # One interpreter per additional platform exercises the native
-          # extension without multiplying the full version matrix.
           - os: ubuntu-24.04-arm
-            python-version: "3.13"
           - os: macos-26-intel
-            python-version: "3.13"
           - os: macos-26
-            python-version: "3.13"
           - os: windows-2025
-            python-version: "3.13"
           - os: windows-11-arm
-            python-version: "3.13"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -138,15 +99,16 @@ jobs:
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           toolchain: stable
-      - run: uv sync --locked
-      - run: uv --directory crates/h11r-python run --locked maturin develop --release
-      - run: uv run --locked pytest
+      # --all-packages builds the h11r workspace member into the environment.
+      # The runner images provide curl and Node.js, the interop peers.
+      - run: uv sync --locked --no-dev --all-packages --group test
+      - run: uv run --no-sync pytest
 
-  python-musl:
-    name: Python 3.13 on musllinux ${{ matrix.arch }}
-    needs: changes
-    if: needs.changes.outputs.code == 'true'
+  # The musllinux wheels' platform, in Alpine.
+  musllinux:
+    name: Python dev on musllinux ${{ matrix.arch }}
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -161,27 +123,52 @@ jobs:
           persist-credentials: false
       # The runner cannot execute JavaScript actions inside Alpine containers
       # on arm64, so the tests run through docker run instead of a job
-      # container.
+      # container. curl and Node.js are the interop peers.
       - name: Test in Alpine
         run: |
           docker run --rm --volume "$PWD:/work" --workdir /work \
             --env UV_PYTHON_DOWNLOADS=never \
-            ghcr.io/astral-sh/uv:python3.13-alpine sh -euxc '
-              apk add --no-cache gcc musl-dev rustup
+            "ghcr.io/astral-sh/uv:python$(cat .python-version)-alpine" sh -euxc '
+              apk add --no-cache build-base curl nodejs rustup
               rustup-init -y --profile minimal
               . "$HOME/.cargo/env"
-              uv sync --locked
-              uv --directory crates/h11r-python run --locked maturin develop --release
-              uv run --locked pytest
+              uv sync --locked --no-dev --all-packages --group test
+              uv run --no-sync pytest
             '
+
+  package:
+    name: Source distribution
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
+      - name: Build the sdist and a wheel from it
+        run: |
+          uv build --package h11r --sdist
+          uv build --wheel dist/*.tar.gz
+      # The locked test dependencies: a new release of one is Dependabot's to
+      # bring in, not a reason for this job to fail.
+      - name: Test the wheel outside the source tree
+        run: |
+          uv export --frozen --no-emit-workspace --no-hashes \
+            --only-group test -o "$RUNNER_TEMP/test-requirements.txt"
+          uv venv "$RUNNER_TEMP/wheel-test"
+          uv pip install --python "$RUNNER_TEMP/wheel-test/bin/python" dist/*.whl \
+            --requirement "$RUNNER_TEMP/test-requirements.txt"
+          cd "$RUNNER_TEMP"
+          "$RUNNER_TEMP/wheel-test/bin/python" -m pytest "$GITHUB_WORKSPACE/crates/h11r-python/tests"
 
   coverage:
     name: Coverage
-    needs: changes
-    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-24.04
-    # OIDC authenticates Codecov without a stored upload secret. Codecov's
-    # GitHub App must be connected before the first upload.
+    timeout-minutes: 30
+    # Codecov uses OIDC, so no long-lived upload token is stored.
     permissions:
       contents: read
       id-token: write
@@ -198,56 +185,29 @@ jobs:
         with:
           tool: cargo-llvm-cov@0.8.7
       - run: uv sync --locked
-      - name: Generate Rust and Python coverage reports
+      # Fails below either floor: fail_under in pyproject.toml for Python,
+      # --fail-under-lines in the Makefile for Rust.
+      - name: Measure Rust and Python coverage
         run: make coverage
-      - name: Upload coverage reports to Codecov
-        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+      - uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
         with:
           disable_search: true
-          # Coverage generation fails in the preceding step. Only an external
-          # upload failure remains advisory.
+          # The coverage step above gates this job; a Codecov outage should not.
           fail_ci_if_error: false
           files: rust.lcov,coverage.xml
           use_oidc: true
 
-  documentation:
-    name: Build documentation
-    needs: changes
-    if: needs.changes.outputs.docs == 'true'
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
-        with:
-          toolchain: stable
-      - run: uv sync --locked
-      - run: make docs
-
   required:
     name: Required checks
     if: always()
-    needs:
-      - changes
-      - lint
-      - rust
-      - msrv
-      - fuzz
-      - python
-      - python-musl
-      - coverage
-      - documentation
+    needs: [lint, rust, fuzz, test, musllinux, package, coverage]
     runs-on: ubuntu-24.04
+    timeout-minutes: 5
     steps:
-      - name: Require successful affected checks
+      - name: Require every check to pass
         env:
           RESULTS: ${{ join(needs.*.result, ' ') }}
         run: |
           for result in $RESULTS; do
-            case "$result" in
-              success|skipped) ;;
-              *) exit 1 ;;
-            esac
+            test "$result" = success
           done

@@ -94,6 +94,7 @@ def main() -> None:
     )
     request_wire += client_http.end_of_message()
 
+    # --8<-- [start:boundary]
     # The server receives those bytes and decides whether to accept the switch.
     server_http.receive_data(request_wire)
     request = next_supplied_event(server_http)
@@ -106,10 +107,12 @@ def main() -> None:
         raise RuntimeError(f"expected EndOfMessage, got {message_end!r}")
     if boundary is not h11r.ReceiveStatus.PAUSED:
         raise RuntimeError(f"expected Upgrade boundary, got {boundary!r}")
+    # --8<-- [end:boundary]
 
     accept = websocket_accept(request)
     print(f"server accepted Upgrade request for {request.target.decode()}")
 
+    # --8<-- [start:switch]
     switch_wire = server_http.send_informational_response(
         101,
         [
@@ -119,6 +122,7 @@ def main() -> None:
         ],
         reason="Switching Protocols",
     )
+    # --8<-- [end:switch]
 
     # The first WebSocket frame can arrive in the same read as the HTTP 101.
     server_websocket = WebSocketConnection(ConnectionType.SERVER)
@@ -141,6 +145,7 @@ def main() -> None:
     if boundary is not h11r.ReceiveStatus.PAUSED:
         raise RuntimeError(f"expected switch boundary, got {boundary!r}")
 
+    # --8<-- [start:handoff]
     # Give retained post-HTTP bytes to wsproto before another transport read.
     trailing_data, transport_closed = client_http.trailing_data
     if transport_closed:
@@ -151,6 +156,7 @@ def main() -> None:
         trailing_data=trailing_data,
     )
     events = list(client_websocket.events())
+    # --8<-- [end:handoff]
     if len(events) != 1 or not isinstance(events[0], TextMessage):
         raise RuntimeError(f"expected one WebSocket text event, got {events!r}")
 

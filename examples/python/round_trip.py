@@ -15,6 +15,7 @@ import socket
 import h11r
 
 
+# --8<-- [start:next_event]
 def next_event(connection: h11r.Connection, transport: socket.socket) -> object:
     """Return the next buffered event, reading only when h11r needs data."""
     while True:
@@ -30,8 +31,10 @@ def next_event(connection: h11r.Connection, transport: socket.socket) -> object:
             continue
 
         return event
+    # --8<-- [end:next_event]
 
 
+# --8<-- [start:receive_request]
 def receive_request(
     connection: h11r.Connection, transport: socket.socket
 ) -> tuple[h11r.Request, bytes]:
@@ -59,6 +62,7 @@ def receive_request(
             raise RuntimeError("connection paused before the request completed")
         else:
             raise RuntimeError(f"unexpected request event: {event!r}")
+    # --8<-- [end:receive_request]
 
 
 def receive_response(
@@ -93,6 +97,7 @@ def receive_response(
 
 
 def main() -> None:
+    # --8<-- [start:setup]
     client_socket, server_socket = socket.socketpair()
     client_socket.settimeout(2)
     server_socket.settimeout(2)
@@ -100,8 +105,10 @@ def main() -> None:
     # Each object tracks one endpoint's view of the same HTTP connection.
     client = h11r.Connection(h11r.Role.CLIENT)
     server = h11r.Connection(h11r.Role.SERVER)
+    # --8<-- [end:setup]
 
     try:
+        # --8<-- [start:request]
         # Sending methods update h11r's state and return wire bytes. The caller
         # must write every returned byte to its transport in the same order.
         client_socket.sendall(
@@ -113,7 +120,9 @@ def main() -> None:
         )
         client_socket.sendall(client.send_data(b"ping"))
         client_socket.sendall(client.end_of_message())
+        # --8<-- [end:request]
 
+        # --8<-- [start:response]
         _request, request_body = receive_request(server, server_socket)
 
         # Echo the request body. Content-Length tells the peer exactly where
@@ -127,15 +136,20 @@ def main() -> None:
         )
         server_socket.sendall(server.send_data(request_body))
         server_socket.sendall(server.end_of_message())
+        # --8<-- [end:response]
 
+        # --8<-- [start:client]
         response, response_body = receive_response(client, client_socket)
         print(f"client received {response.status_code} with {response_body!r}")
+        # --8<-- [end:client]
 
+        # --8<-- [start:reuse]
         # Keep-alive reuse is explicit. Both the outgoing and incoming message
         # must be complete before either endpoint starts its next cycle.
         client.start_next_cycle()
         server.start_next_cycle()
         print("connection is ready for another request")
+        # --8<-- [end:reuse]
     finally:
         client_socket.close()
         server_socket.close()

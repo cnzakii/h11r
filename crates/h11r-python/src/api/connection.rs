@@ -7,56 +7,6 @@ use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyAny, PyBytes};
 use std::collections::VecDeque;
 
-/// A Sans-I/O HTTP/1 connection.
-///
-/// Supply transport bytes with `receive_data()`, poll semantic events with
-/// `next_event()`, and write bytes returned by the send methods. Client and
-/// server state are tracked together regardless of the local role.
-///
-/// Construct a connection as:
-///
-/// ```text
-/// Connection(
-///     role,
-///     *,
-///     max_head_bytes=65536,
-///     max_header_count=100,
-///     lenient=False,
-/// )
-/// ```
-///
-/// `role` selects the local client or server endpoint. `max_head_bytes`
-/// defaults to 65,536 and limits each inbound head or trailer section, each
-/// chunk-size line, and the total chunk-extension bytes of one message.
-/// `max_header_count` defaults to 100 and limits each inbound head or trailer
-/// section's field count.
-///
-/// Attributes:
-///     local_state (State): The local protocol actor's lifecycle state.
-///     peer_state (State): The peer protocol actor's lifecycle state.
-///     peer_http_version (bytes | None): The most recently parsed peer HTTP
-///         version, if any.
-///     keep_alive (bool): Whether HTTP may continue on this connection after the
-///         current exchange. It becomes false once either actor requires
-///         closure, closes, fails, or switches protocols.
-///     client_is_waiting_for_100_continue (bool): Whether the client is waiting
-///         for `100 Continue`.
-///     trailing_data (tuple[bytes, bool]): Bytes retained beyond the HTTP
-///         boundary and whether transport EOF was received.
-///     buffered_nbytes (int): How many received bytes are held but not yet
-///         parsed.
-///
-/// By default the connection is as strict as RFC 9110 and RFC 9112 allow.
-/// `lenient=True` changes only how a `Role.CLIENT` connection parses the
-/// response heads it receives; a server connection behaves the same either
-/// way, because requests are never parsed leniently. A lenient client accepts
-/// what mainstream clients tolerate: invalid field lines are dropped, and
-/// whitespace before a field's colon or between status-line elements is
-/// accepted. A connection that drops a field line is not reused, since the
-/// line may have framed the message.
-///
-/// Raises:
-///     ValueError: If any inbound limit is zero.
 #[pyclass(name = "Connection", module = "h11r")]
 #[derive(Debug)]
 pub(super) struct PyConnection(
@@ -89,18 +39,6 @@ impl PyConnection {
         ))
     }
 
-    /// Append bytes received from the peer; empty bytes mark EOF.
-    ///
-    /// A `bytes` object that falls wholly within a message body is not
-    /// copied: it becomes the `data` of its own `Data` event. Other buffers
-    /// are copied once into such a `bytes` object.
-    ///
-    /// Args:
-    ///     data (bytes | bytearray | memoryview): Bytes read from the transport.
-    ///
-    /// Raises:
-    ///     TypeError: If `data` does not implement the buffer protocol.
-    ///     LocalProtocolError: If non-empty data follows EOF.
     fn receive_data(&mut self, data: &Bound<'_, PyAny>) -> PyResult<()> {
         // Exact `bytes` only: a subclass or a mutable buffer could change what
         // consumers observe, so those are copied once first.
@@ -112,17 +50,6 @@ impl PyConnection {
         self.0.receive_data(bytes.as_bytes()).map_err(local_error)
     }
 
-    /// Return the next peer event or a receive status.
-    ///
-    /// Returns:
-    ///     event_or_status (Request | InformationalResponse | Response | Data | EndOfMessage | ConnectionClosed | ReceiveStatus):
-    ///         A protocol event, `ReceiveStatus.NEED_DATA` when more transport
-    ///         bytes are required, or `ReceiveStatus.PAUSED` at a cycle or
-    ///         switch boundary.
-    ///
-    /// Raises:
-    ///     RemoteProtocolError: If peer bytes violate HTTP syntax, framing,
-    ///         configured limits, or protocol state.
     fn next_event(&mut self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         if let Some(data) = self.1.pop_front() {
             let len = data.bind(py).as_bytes().len();
@@ -146,28 +73,6 @@ impl PyConnection {
         }
     }
 
-    /// Serialize a request head.
-    ///
-    /// Args:
-    ///     method (str | bytes | bytearray | memoryview): Case-sensitive ASCII
-    ///         HTTP method.
-    ///     target (str | bytes | bytearray | memoryview): ASCII request target.
-    ///         See RFC 9112 Section 3.2.
-    ///     headers (Iterable): `(name, value)` pairs. Each item accepts ASCII
-    ///         `str`, `bytes`, `bytearray`, or `memoryview`.
-    ///     http_version (str | bytes | bytearray | memoryview | None): `b"1.1"`
-    ///         (default) or `b"1.0"`.
-    ///
-    /// Returns:
-    ///     wire_bytes (bytes): Bytes for the caller to write to the transport.
-    ///
-    /// Raises:
-    ///     TypeError: If a header is not a two-item tuple or an input is not
-    ///         text or a buffer.
-    ///     ValueError: If text is non-ASCII, the method is invalid, or the HTTP
-    ///         version is unsupported.
-    ///     LocalProtocolError: If the head, body framing, or current state is
-    ///         invalid. The connection is unchanged after this error.
     #[pyo3(signature = (method, target, headers, *, http_version = None))]
     fn send_request(
         &mut self,
@@ -189,25 +94,6 @@ impl PyConnection {
             .map_err(local_error)
     }
 
-    /// Serialize an informational response head.
-    ///
-    /// Args:
-    ///     status_code (int): A status in the range 100 through 199.
-    ///     headers (Iterable | None): Optional `(name, value)` pairs. Each item
-    ///         accepts ASCII `str`, `bytes`, `bytearray`, or `memoryview`.
-    ///     reason (str | bytes | bytearray | memoryview | None): Optional ASCII
-    ///         reason phrase.
-    ///     http_version (str | bytes | bytearray | memoryview | None): `b"1.1"`
-    ///         (default) or `b"1.0"`.
-    ///
-    /// Returns:
-    ///     wire_bytes (bytes): Bytes for the caller to write to the transport.
-    ///
-    /// Raises:
-    ///     TypeError: If a header is not a two-item tuple or an input is not
-    ///         text or a buffer.
-    ///     ValueError: If the status, text, or HTTP version is invalid.
-    ///     LocalProtocolError: If the response or current state is invalid.
     #[pyo3(signature = (status_code, headers = None, *, reason = None, http_version = None))]
     fn send_informational_response(
         &mut self,
@@ -229,26 +115,6 @@ impl PyConnection {
             .map_err(local_error)
     }
 
-    /// Serialize a final response head.
-    ///
-    /// Args:
-    ///     status_code (int): A status in the range 200 through 599.
-    ///     headers (Iterable | None): Optional `(name, value)` pairs. Each item
-    ///         accepts ASCII `str`, `bytes`, `bytearray`, or `memoryview`.
-    ///     reason (str | bytes | bytearray | memoryview | None): Optional ASCII
-    ///         reason phrase.
-    ///     http_version (str | bytes | bytearray | memoryview | None): `b"1.1"`
-    ///         (default) or `b"1.0"`.
-    ///
-    /// Returns:
-    ///     wire_bytes (bytes): Bytes for the caller to write to the transport.
-    ///
-    /// Raises:
-    ///     TypeError: If a header is not a two-item tuple or an input is not
-    ///         text or a buffer.
-    ///     ValueError: If the status, text, or HTTP version is invalid.
-    ///     LocalProtocolError: If the response, body framing, or current state
-    ///         is invalid. The connection is unchanged after this error.
     #[pyo3(signature = (status_code, headers = None, *, reason = None, http_version = None))]
     fn send_response(
         &mut self,
@@ -270,46 +136,10 @@ impl PyConnection {
             .map_err(local_error)
     }
 
-    /// Serialize body data into one bytes object.
-    ///
-    /// Args:
-    ///     data (bytes | bytearray | memoryview): Body bytes.
-    ///
-    /// Returns:
-    ///     wire_bytes (bytes): Framed bytes for the caller to write to the
-    ///         transport.
-    ///
-    /// Raises:
-    ///     TypeError: If `data` does not implement the buffer protocol.
-    ///     LocalProtocolError: If body data is forbidden or violates framing.
     fn send_data(&mut self, py: Python<'_>, data: &Bound<'_, PyAny>) -> PyResult<Py<PyBytes>> {
         framed(py, data, |length| self.0.send_data_framing(length))
     }
 
-    /// Return `(prefix, original_object, suffix)` without copying body bytes.
-    ///
-    /// Contiguous buffers use their byte length. Other objects must expose
-    /// `nbytes` as the exact number of body bytes represented by the object.
-    ///
-    /// Write the prefix, exactly the determined number of body bytes, and the
-    /// suffix in order. After a partial body write, resume until the body and
-    /// suffix are complete or discard the connection.
-    ///
-    /// Args:
-    ///     data (object): A contiguous buffer or an object with an integer
-    ///         `nbytes` property.
-    ///
-    /// Returns:
-    ///     parts (tuple[bytes, object, bytes]): Framing prefix, the identical
-    ///         input object, and framing suffix.
-    ///
-    /// Raises:
-    ///     TypeError: If `data` is neither a buffer nor byte-sized, or if
-    ///         `nbytes` is not an integer.
-    ///     ValueError: If the buffer is not contiguous.
-    ///     OverflowError: If `nbytes` is negative or does not fit in the
-    ///         platform's address size.
-    ///     LocalProtocolError: If body data is forbidden or violates framing.
     fn send_data_parts(
         &mut self,
         py: Python<'_>,
@@ -324,24 +154,6 @@ impl PyConnection {
         ))
     }
 
-    /// Finish the current message and return its terminating framing.
-    ///
-    /// Core fields that require header-time processing are rejected in
-    /// trailers. Extension trailer fields remain the caller's responsibility.
-    ///
-    /// Args:
-    ///     trailers (Iterable | None): Optional `(name, value)` pairs. Each item
-    ///         accepts ASCII `str`, `bytes`, `bytearray`, or `memoryview`.
-    ///
-    /// Returns:
-    ///     wire_bytes (bytes): Message terminator bytes for the caller to write
-    ///         to the transport.
-    ///
-    /// Raises:
-    ///     TypeError: If a trailer is not a two-item tuple or an input is not
-    ///         text or a buffer.
-    ///     ValueError: If trailer text is non-ASCII.
-    ///     LocalProtocolError: If framing is incomplete or forbids trailers.
     #[pyo3(signature = (trailers = None))]
     fn end_of_message(
         &mut self,
@@ -355,57 +167,41 @@ impl PyConnection {
             .map_err(local_error)
     }
 
-    /// Reset a completed reusable exchange.
-    ///
-    /// Raises:
-    ///     LocalProtocolError: If either actor is incomplete, reuse is disabled,
-    ///         or a protocol switch is pending.
     fn start_next_cycle(&mut self) -> PyResult<()> {
         self.0.start_next_cycle().map_err(local_error)
     }
 
-    /// Mark the local protocol actor as closed.
-    ///
-    /// Raises:
-    ///     LocalProtocolError: If closing is invalid in the current local state.
     fn close(&mut self) -> PyResult<()> {
         self.0.close().map_err(local_error)
     }
 
-    /// The local protocol actor's lifecycle state.
     #[getter]
     fn local_state(&self) -> PyState {
         self.0.local_state().into()
     }
-    /// The peer protocol actor's lifecycle state.
     #[getter]
     fn peer_state(&self) -> PyState {
         self.0.peer_state().into()
     }
-    /// The most recently parsed peer HTTP version, if any.
     #[getter]
     fn peer_http_version<'py>(&self, py: Python<'py>) -> Option<Bound<'py, PyBytes>> {
         self.0
             .peer_http_version()
             .map(|version| py_version(py, version))
     }
-    /// Whether HTTP may continue on this connection after the current exchange.
     #[getter]
     fn keep_alive(&self) -> bool {
         self.0.keep_alive()
     }
-    /// Whether the client is waiting for `100 Continue`.
     #[getter]
     fn client_is_waiting_for_100_continue(&self) -> bool {
         self.0.client_is_waiting_for_100_continue()
     }
-    /// Buffered bytes beyond HTTP plus whether EOF was received.
     #[getter]
     fn trailing_data<'py>(&self, py: Python<'py>) -> (Bound<'py, PyBytes>, bool) {
         let (data, eof) = self.0.trailing_data();
         (PyBytes::new(py, data), eof)
     }
-    /// How many received bytes are held but not yet parsed.
     #[getter]
     fn buffered_nbytes(&self) -> usize {
         self.0.trailing_data().0.len() + self.0.held_body_len()

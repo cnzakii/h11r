@@ -1,0 +1,56 @@
+repos:
+  - repo: local
+    hooks:
+      - id: uv-lock
+        name: Check uv lockfile
+        entry: uv lock --check
+        language: system
+        pass_filenames: false
+
+      - id: ruff-format
+        name: Check Python formatting
+        entry: uv run --locked ruff format --check .
+        language: system
+        pass_filenames: false
+
+      - id: ruff-check
+        name: Lint Python
+        entry: uv run --locked ruff check .
+        language: system
+        pass_filenames: false
+
+      - id: ty
+        name: Check Python types
+        entry: uv run --locked ty check
+        language: system
+        pass_filenames: false
+
+      # The fuzz harness is a separate Cargo workspace, so each Rust hook
+      # checks it too.
+      - id: rustfmt
+        name: Check Rust formatting
+        entry: >-
+          sh -c 'cargo fmt --all -- --check &&
+          cargo fmt --manifest-path fuzz/Cargo.toml -- --check'
+        language: system
+        pass_filenames: false
+
+      - id: clippy
+        name: Lint Rust
+        entry: >-
+          sh -c 'cargo clippy --workspace --all-targets --all-features --locked -- -D warnings &&
+          cargo clippy --manifest-path fuzz/Cargo.toml --bins --locked -- -D warnings'
+        language: system
+        pass_filenames: false
+
+      - id: release-notes
+        name: Self-test the release notes script
+        entry: uv run --locked python .github/scripts/release_notes.py --self-test
+        language: system
+        pass_filenames: false
+
+      - id: benchmark-environment
+        name: Self-test the benchmark environment guard
+        entry: uv run --locked python crates/h11r-python/benchmarks/environment.py --self-test
+        language: system
+        pass_filenames: false

@@ -24,6 +24,7 @@ from typing import BinaryIO
 import h11r
 
 
+# --8<-- [start:region]
 @dataclass(frozen=True)
 class FileRegion:
     """A transport-owned file and the byte range to send from it."""
@@ -31,6 +32,7 @@ class FileRegion:
     file: BinaryIO
     offset: int
     nbytes: int
+    # --8<-- [end:region]
 
 
 def send_file_region(transport: socket.socket, region: FileRegion) -> None:
@@ -45,6 +47,7 @@ def send_file_region(transport: socket.socket, region: FileRegion) -> None:
         remaining -= sent
 
 
+# --8<-- [start:recv_into]
 def next_event(
     connection: h11r.Connection, transport: socket.socket, buffer: memoryview
 ) -> object:
@@ -57,6 +60,7 @@ def next_event(
             connection.receive_data(buffer[:received])
             continue
         return event
+    # --8<-- [end:recv_into]
 
 
 def receive_body(
@@ -141,6 +145,7 @@ def main() -> None:
             region = FileRegion(
                 body_file, offset=len(b"ignored prefix:"), nbytes=len(body)
             )
+            # --8<-- [start:parts]
             prefix, unchanged_region, suffix = client.send_data_parts(region)
 
             # The middle object is the identical proxy. Preserve this order and
@@ -152,6 +157,7 @@ def main() -> None:
             send_file_region(client_socket, unchanged_region)
             client_socket.sendall(suffix)
             client_socket.sendall(client.end_of_message())
+            # --8<-- [end:parts]
 
             received_body = receive_body(server, server_socket, receive_buffer)
             assert received_body == body

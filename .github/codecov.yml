@@ -1,0 +1,15 @@
+# Coverage may drop by up to 1% from the base commit, the margin the floors
+# keep below the measured totals (CONTRIBUTING.md): fail_under in
+# pyproject.toml for Python and --fail-under-lines in the Makefile's coverage
+# target for Rust. The floors stay the hard limit.
+coverage:
+  status:
+    project:
+      default:
+        target: auto
+        threshold: 1%
+    # A small patch loses about a point per uncovered line, so its coverage is
+    # reported without failing the check.
+    patch:
+      default:
+        informational: true

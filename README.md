@@ -1,8 +1,9 @@
-<p align="center">
-  <img src="https://github.com/cnzakii/h11r/raw/refs/heads/main/docs/site/assets/h11r.svg" width="144" height="144" alt="h11r logo">
-</p>
-
-<h1 align="center">h11r</h1>
+<h1 align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://github.com/cnzakii/h11r/raw/refs/heads/main/docs/overrides/assets/brand/h11r-lockup-dark.svg">
+    <img src="https://github.com/cnzakii/h11r/raw/refs/heads/main/docs/overrides/assets/brand/h11r-lockup-light.svg" height="56" alt="h11r">
+  </picture>
+</h1>
 
 <p align="center">
   <strong>A fast, typed <a href="https://sans-io.readthedocs.io/">Sans-I/O</a> HTTP/1.1 engine with a Rust core and Python API.</strong>
@@ -28,8 +29,8 @@ your calls into bytes to send; your code decides how and when those bytes move.
 
 ## Why h11r
 
-- **Fast.** On browser-to-API traffic and 1 MiB transfers, `h11r` completes
-  HTTP/1.1 exchanges 13–39× faster than the pure-Python [h11][h11] in every
+- **Fast.** On requests and 1 MiB transfers, `h11r` completes
+  HTTP/1.1 exchanges 4–20× faster than the pure-Python [h11][h11] in every
   [measured scenario](#performance).
 - **Strict about message boundaries.** Ambiguous framing such as
   `Transfer-Encoding` with `Content-Length` is rejected, request targets must
@@ -41,7 +42,28 @@ your calls into bytes to send; your code decides how and when those bytes move.
 - **Fits any runtime.** `h11r` never opens sockets or starts an event loop, so
   the same code works with `asyncio`, threads, Trio, or in-memory tests.
 
-## Quick look
+## Installation
+
+```console
+python -m pip install h11r
+```
+
+Or add it to a [uv](https://docs.astral.sh/uv/) project:
+
+```console
+uv add h11r
+```
+
+`h11r` supports CPython 3.11 through 3.15, including free-threaded 3.14t and
+3.15t. Wheels are published for Linux (glibc and musl), macOS, and Windows.
+
+The protocol core is also a Rust crate with its own [API docs][rust-api]:
+
+```console
+cargo add h11r
+```
+
+## Example
 
 A client and a server exchange one request in memory. A real program writes
 each returned `bytes` object to its socket and passes the bytes it reads to
@@ -83,27 +105,6 @@ Each message is a head, any number of `send_data()` calls, and
 `Transfer-Encoding: chunked`; an HTTP/1.1 response without either is sent
 chunked.
 
-## Installation
-
-```console
-python -m pip install h11r
-```
-
-Or add it to a [uv](https://docs.astral.sh/uv/) project:
-
-```console
-uv add h11r
-```
-
-`h11r` supports CPython 3.11 through 3.15, including free-threaded 3.14t and
-3.15t. Wheels are published for Linux (glibc and musl), macOS, and Windows.
-
-The protocol core is also a Rust crate with its own [API docs][rust-api]:
-
-```console
-cargo add h11r
-```
-
 ## What h11r handles
 
 Each `Connection` is one endpoint of an HTTP/1.1 connection, in the client or
@@ -119,67 +120,78 @@ connections can run in parallel, including on free-threaded CPython.
 
 ## Documentation
 
-- [First client request][first-client-guide]: start here. The tutorials go on
-  to a [client/server round trip][round-trip-guide] over a real stream.
-- [Core concepts][protocol-model]: events, connection cycles, receive
-  statuses, and error boundaries.
-- [Transport integration][integration-guide]: connect a `Connection` to
-  synchronous or asynchronous byte streams.
-- [Advanced patterns][advanced-guide]: streaming, buffer-preserving writes,
-  pipelining, and protocol handoff.
-- [Runnable examples][examples]: complete programs, including an
-  [`asyncio` server][asyncio-example] and a
-  [WebSocket Upgrade handoff][upgrade-example] to `wsproto`.
+- [Your first request][first-request]: start here. The tutorials go on to a
+  client/server round trip over a real stream and a streamed body.
+- [Guides][guides]: serve with asyncio, handle events, reuse connections, and
+  handle errors and limits.
+- [Advanced][advanced]: passthrough writes and protocol handoff after Upgrade
+  or CONNECT.
+- [API reference][python-api]: methods, events, header fields, and
+  exceptions.
+- [Runnable examples][examples]: complete programs used throughout the
+  documentation.
 
 ## Performance
 
-Each scenario runs complete exchanges through the public APIs of `h11r` and
-`h11`, measured with `pyperf`. Requests carry the header fields of a browser
-calling a JSON API, and the server answers with typical response fields and a
-JSON body. Two scenarios move a 1 MiB body in 64 KiB transport reads or
-writes, one in each direction, using each library's way of passing body
-objects through without copying them. The Plaintext scenario follows
-TechEmpower's: 16 pipelined requests arrive in one read. Connections are
-reused, so the timer covers parsing, framing, state transitions, event
-construction, and serialization.
+[`crates/h11r-python/benchmarks/compare.py`][benchmark-script] runs a client
+and a server of the same library in memory on one core, so the numbers are
+what the protocol work costs, without sockets, TLS, or an event loop. Request
+rates and latency follow gRPC's benchmarking guide: one request in flight,
+then 16 pipelined as in TechEmpower's Plaintext test. Timing follows pyperf's
+guidance. Each table compares one dimension; the last column is how many
+times better h11r does, or h11 where it names h11.
 
-The second table follows gRPC's latency benchmark: one round trip in flight,
-each timed on its own with the garbage collector enabled, reporting the median
-and the 99th percentile. Memory is the resident size a server holds per
-keep-alive connection between requests.
+<!-- benchmark:start -->
 
-<!-- benchmark-table:start -->
-| Scenario | h11r (µs/op) | h11 (µs/op) | Relative throughput |
-| --- | ---: | ---: | ---: |
-| API GET · 10 fields | 3.23 | 99.53 | 30.8× |
-| JSON POST · 1 KiB | 3.82 | 111.95 | 29.3× |
-| Fragmented GET · 16 B reads | 8.01 | 149.50 | 18.7× |
-| Chunked upload · 64 KiB | 20.68 | 275.27 | 13.3× |
-| Upload · 1 MiB in 64 KiB reads | 10.85 | 315.73 | 29.1× |
-| Download · 1 MiB in 64 KiB writes | 4.68 | 141.76 | 30.3× |
-| TechEmpower Plaintext · 16 pipelined | 30.31 | 1170.63 | 38.6× |
-| Client/server round trip | 5.14 | 189.82 | 37.0× |
+**Requests per second** (higher is better)
 
-_Environment: h11r 0.4.0 · h11 0.16.0 · CPython 3.13.5 (64-bit) · Intel(R) Xeon(R) Platinum 8336C CPU @ 2.30GHz · Linux x86_64 · 2026-11-23_
+|  | h11r | h11 | h11r advantage |
+|---|---:|---:|---:|
+| 1 in flight | 323,318 | 22,184 | 14.6× |
+| 1 in flight, browser headers | 249,233 | 15,756 | 15.8× |
+| 16 pipelined | 1,005,003 | 51,930 | 19.4× |
+| new connection each | 287,622 | 18,100 | 15.9× |
 
-| Measurement | h11r | h11 | h11 ÷ h11r |
-| --- | ---: | ---: | ---: |
-| Round-trip latency · P50 | 5.06 µs | 183.48 µs | 36.3× |
-| Round-trip latency · P99 | 10.15 µs | 288.11 µs | 28.4× |
-| Memory per idle connection | 0.75 KiB | 0.94 KiB | 1.2× |
+**Bulk transfer, Gbit/s** (higher is better)
 
-_Environment: h11r 0.4.0 · h11 0.16.0 · CPython 3.13.5 · Intel(R) Xeon(R) Platinum 8336C CPU @ 2.30GHz · Linux x86_64 · 2026-11-23_
-<!-- benchmark-table:end -->
+|  | h11r | h11 | h11r advantage |
+|---|---:|---:|---:|
+| download, 1 MiB in 64 KiB writes | 291 | 52.0 | 5.6× |
+| upload, 1 MiB in 64 KiB writes | 290 | 51.0 | 5.7× |
+| upload, chunked, 100 writes of 10 KiB | 70.0 | 14.4 | 4.9× |
 
-These are protocol-layer measurements. They exclude sockets, TLS, event-loop
-scheduling, and application work, so end-to-end gains depend on how much of
-your program's time HTTP/1.1 processing takes.
+<details>
+<summary>Request latency and memory</summary>
 
-Inspect the benchmark sources ([throughput][benchmark-script],
-[latency and memory][latency-script]) and raw results
-([throughput][benchmark-results], [latency and memory][latency-results]), or
-follow the
-[reproduction steps](https://github.com/cnzakii/h11r/blob/main/CONTRIBUTING.md#performance-changes).
+**Request latency, µs** (lower is better)
+
+|  | h11r | h11 | h11r advantage |
+|---|---:|---:|---:|
+| P50, 1 in flight | 3.25 | 44.3 | 13.6× |
+| P99, 1 in flight | 3.92 | 51.7 | 13.2× |
+| P50, 1 in flight, browser headers | 4.08 | 62.7 | 15.4× |
+| P99, 1 in flight, browser headers | 5.08 | 72.5 | 14.3× |
+
+**Memory per idle connection, KiB** (lower is better)
+
+|  | h11r | h11 | h11r advantage |
+|---|---:|---:|---:|
+| HTTP/1.1 | 0.458 | 0.942 | 2.1× |
+
+</details>
+
+_Environment: h11r 0.4.0 · h11 0.16.0 · CPython 3.13.12 · Apple M4 · Darwin arm64 · 2026-11-29_
+
+<!-- benchmark:end -->
+
+These are protocol-layer measurements. End-to-end gains depend on how much of
+your program's time goes to HTTP/1.1 processing rather than sockets, TLS, and
+application work.
+
+## Related projects
+
+[ngh2](https://github.com/cnzakii/ngh2) (HTTP/2) and [ngquic](https://github.com/cnzakii/ngquic) (QUIC and HTTP/3)
+are the other Sans-I/O protocol libraries for Python in this family.
 
 ## Contributing
 
@@ -190,18 +202,12 @@ guidance.
 
 MIT
 
-[benchmark-results]: https://github.com/cnzakii/h11r/blob/main/docs/assets/python-benchmark.json
-[benchmark-script]: https://github.com/cnzakii/h11r/blob/main/crates/h11r-python/benchmarks/compare_h11.py
-[latency-results]: https://github.com/cnzakii/h11r/blob/main/docs/assets/python-latency-memory.json
-[latency-script]: https://github.com/cnzakii/h11r/blob/main/crates/h11r-python/benchmarks/latency_memory.py
-[first-client-guide]: https://h11r.readthedocs.io/en/stable/getting-started/
-[round-trip-guide]: https://h11r.readthedocs.io/en/stable/round-trip/
-[upgrade-example]: https://github.com/cnzakii/h11r/blob/main/examples/python/websocket_upgrade.py
+[benchmark-script]: https://github.com/cnzakii/h11r/blob/main/crates/h11r-python/benchmarks/compare.py
 [examples]: https://github.com/cnzakii/h11r/tree/main/examples/python
+[first-request]: https://h11r.readthedocs.io/learn/first-request/
+[guides]: https://h11r.readthedocs.io/guides/asyncio-server/
+[advanced]: https://h11r.readthedocs.io/advanced/passthrough-writes/
+[python-api]: https://h11r.readthedocs.io/reference/
 [h11]: https://h11.readthedocs.io/
-[asyncio-example]: https://github.com/cnzakii/h11r/blob/main/examples/python/asyncio_server.py
-[protocol-model]: https://h11r.readthedocs.io/en/stable/concepts/
-[integration-guide]: https://h11r.readthedocs.io/en/stable/integration/
-[advanced-guide]: https://h11r.readthedocs.io/en/stable/advanced/
 [contributing-guide]: https://github.com/cnzakii/h11r/blob/main/CONTRIBUTING.md
 [rust-api]: https://docs.rs/h11r

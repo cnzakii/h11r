@@ -46,6 +46,7 @@ class AsyncHTTPConnection:
         self.writer = writer
         self.protocol = h11r.Connection(h11r.Role.SERVER)
 
+    # --8<-- [start:next_event]
     async def next_event(self) -> object:
         """Return the next event, reading only when h11r requests bytes."""
         while True:
@@ -65,14 +66,18 @@ class AsyncHTTPConnection:
             # StreamReader returns b"" at EOF. h11r needs to receive that empty
             # value so it can distinguish a clean close from a truncated body.
             self.protocol.receive_data(data)
+        # --8<-- [end:next_event]
 
+    # --8<-- [start:write]
     async def write(self, data: bytes) -> None:
         """Write protocol bytes and respect asyncio's flow control."""
         self.writer.write(data)
         # write() only queues bytes. drain() waits when the transport's buffer
         # crosses its high-water mark, providing back-pressure to this task.
         await self.writer.drain()
+        # --8<-- [end:write]
 
+    # --8<-- [start:read_request]
     async def read_request(self) -> tuple[h11r.Request, bytes] | None:
         """Read one request, returning None when the peer closes while idle."""
         request: h11r.Request | None = None
@@ -112,6 +117,7 @@ class AsyncHTTPConnection:
                 raise RuntimeError("HTTP parsing paused inside an active request")
             else:
                 raise RuntimeError(f"unexpected server event: {event!r}")
+        # --8<-- [end:read_request]
 
     async def send_response(
         self,
@@ -178,6 +184,7 @@ async def handle_connection(
 
     try:
         while True:
+            # --8<-- [start:errors]
             try:
                 incoming = await connection.read_request()
             except RequestTooLarge:
@@ -209,6 +216,7 @@ async def handle_connection(
                     b"invalid HTTP request\n",
                 )
                 break
+            # --8<-- [end:errors]
 
             if incoming is None:
                 break
@@ -226,12 +234,14 @@ async def handle_connection(
                 head_only=request.method == b"HEAD",
             )
 
+            # --8<-- [start:reuse]
             if not connection.protocol.keep_alive:
                 break
 
             # This releases a buffered pipelined request, if one arrived in the
             # same read. h11r still exposes it only after the prior response.
             connection.protocol.start_next_cycle()
+            # --8<-- [end:reuse]
     except (ConnectionError, h11r.LocalProtocolError) as error:
         print(f"connection failed: {peer}: {error}")
     finally:

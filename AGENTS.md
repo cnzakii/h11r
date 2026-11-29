@@ -1,60 +1,77 @@
 # h11r Repository Guidance
 
 Read [CONTRIBUTING.md](CONTRIBUTING.md) first: its setup, checks, protocol
-decision rules, code conventions, and test rules apply to every change. This
+decision rules, code conventions and test rules apply to every change. This
 file adds what an agent needs beyond them.
 
 ## Product Boundary
 
-- `h11r` is a Sans-I/O HTTP/1.1 protocol engine with a Rust core and a
-  Python package.
+- `h11r` is a Sans-I/O HTTP/1.1 protocol library (RFC 9110, 9112) with a
+  Rust core, the `h11r` crate on crates.io, and a Python package, a PyO3
+  binding over that crate.
 - HTTP/1.1 is the whole product, not one module in a larger protocol suite. Do
   not add other protocol implementations or an umbrella-project hierarchy.
+- The Rust core owns connection state, framing, parsing and validation; it
+  parses heads through httparse. The binding owns the Python objects, event
+  and error translation, buffer handling, type stubs and packaging, and adds
+  no protocol rules of its own.
 - Upgrade and handoff behavior belongs here only where HTTP/1.1 requires the
   connection boundary; ownership of the next protocol stays with the caller.
-- Keep socket, TLS, async runtime, timeout, client, server, and
-  connection-pool ownership outside the protocol core.
+- Sockets, TLS, async runtimes, timeouts, clients, servers and connection
+  pools stay outside: callers pass received bytes in, and send what comes
+  out.
+- RFCs and their errata are authority. hyper, Go `net/http`, llhttp,
+  actix-http and h11 are observed practice, evidence about interoperability
+  rather than specification.
 
-## Repository Map
+## Design Rules
 
-- `crates/h11r/src`: the Rust core. `connection/` holds `Connection`, split
-  into receiving (`receive.rs`) and sending (`send.rs`); `state.rs` is the
-  client and server lifecycle state machine; `wire/` parses heads (through
-  httparse), framing fields, chunked bodies, and request targets.
-- `crates/h11r/tests`: `conformance.rs` (RFC requirements) and
-  `protocol.rs` (engine behavior). `crates/h11r/benches` holds the Criterion
-  benchmarks.
-- `crates/h11r-python`: the PyO3 binding (`src/api`), the Python package and
-  its stubs (`python/h11r/_core.pyi`), tests, and benchmarks:
-  `compare_h11.py` and `latency_memory.py` by hand, whose results in
-  `docs/assets` render the published tables, and `test_codspeed.py` on every
-  pull request.
-- `examples/python`: runnable examples, executed by `test_examples.py`.
-- `fuzz`: cargo-fuzz targets for receiving, sending, fragmentation, and whole
-  exchanges.
-- `docs/site`: the public documentation site.
-- `.github/workflows`: `ci.yml` runs the local gate, the Python and platform
-  matrix, MSRV, fuzzing, coverage, and the documentation build;
-  `codspeed.yml` tracks benchmarks; `release.yml` publishes tags. Actions are
-  pinned to commit SHAs, which Dependabot updates monthly, except
-  `dtolnay/rust-toolchain`: it has no release tags, so its pin is refreshed
-  by hand to a current `master` commit.
+- Dependencies point one way: the binding builds on the core, which depends
+  neither on PyO3 nor on I/O, and the binding adds no modes or flags to it.
+- Share a conversion or helper rather than copying it; two copies of one
+  rule drift apart.
+- An error surfaces on the object the caller holds, so the caller knows
+  what failed. A rejected call leaves the connection unchanged.
+- Public API grows only for a caller who needs it, in both languages.
+- Platform-specific code builds and runs only where it is implemented, and
+  its tests skip elsewhere with a stated reason.
+
+## Native Code Rules
+
+- Both crates forbid `unsafe` code; keep it that way.
+- Python docstrings live in `crates/h11r-python/python/h11r/_core.pyi`. A
+  `///` comment on a `#[pyclass]`, `#[pymethods]` item or exception becomes
+  the runtime `__doc__`, so the binding keeps Rust-only notes in `//`
+  comments; the core crate's rustdoc is its docs.rs API.
+- The extension runs without the GIL on free-threaded CPython. Immutable
+  `bytes` may be borrowed or held; any other buffer is copied once before it
+  is read, since another thread may mutate it. Event and value classes are
+  `frozen`.
+- Core errors become `LocalProtocolError` or `RemoteProtocolError` through
+  the binding's shared conversions, never ad hoc exceptions.
+- Ruff and ty do not check Rust: binding changes must also pass rustfmt and
+  Clippy, compile, and run the relevant Rust and Python tests.
 
 ## Working Rules
 
-- Read the affected implementation, its callers, tests, exports, stubs, and
-  configuration before editing. Update Python runtime exports, type stubs,
-  and tests together when the Python API changes.
-- Establish the requested outcome and its non-goals before adding files,
-  options, or abstractions.
-- Stop and ask before a change CONTRIBUTING.md says to discuss first: new
-  public API, protocol behavior, or a substantial design change.
-- For a protocol choice, apply the decision rules in CONTRIBUTING.md and
-  present the RFC text and implementation comparison behind it.
-- Report exactly which checks ran and their results. Never claim that a check
-  passed without running it.
-- Keep generated artifacts, build output, local environments, editor state,
-  reports, and personal instructions out of version control.
-
-Work is complete only after the relevant focused checks and `make check` pass,
-followed by a read-only review of the final diff.
+- Read the affected implementation, its callers, tests, exports, stubs and
+  configuration before editing. Establish the requested outcome and its
+  non-goals before adding files or abstractions.
+- Open an issue or ask before adding public API, changing protocol behavior
+  or making a substantial design change, as CONTRIBUTING.md asks. For a
+  protocol choice, present the RFC text and implementation comparison behind
+  it.
+- A Python contract changes in its runtime code, exports, stub, tests and
+  changelog together; a Rust contract in its code, rustdoc, tests and
+  changelog.
+- Tests never import from each other; shared fixtures live in `conftest.py`.
+- Verify platform-specific behavior on that platform. For a fix, break the
+  code once by hand and confirm a test fails.
+- Run the checks of CONTRIBUTING.md on what you touch, and report exactly
+  which ran and their results. Never claim that a check passed without
+  running it.
+- Actions are pinned to commit SHAs, which Dependabot updates, except
+  `dtolnay/rust-toolchain`: it has no release tags, so its pin is refreshed
+  by hand to a current `master` commit.
+- Keep generated output, local environments, editor state, temporary
+  reports and personal instructions out of version control.

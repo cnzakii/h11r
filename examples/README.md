@@ -52,15 +52,18 @@ This lets h11r distinguish a clean close from a truncated HTTP message.
 
 ## Recommended learning path
 
-| Lesson | What it teaches |
-| --- | --- |
-| [`first_client.py`](python/first_client.py) | Serialize one client request and turn a complete response into events |
-| [`round_trip.py`](python/round_trip.py) | Request, `Data`, `EndOfMessage`, response, and keep-alive reuse over a synchronous byte stream |
-| [`streaming_body.py`](python/streaming_body.py) | Incremental body consumption, chunked framing, and trailers without collecting the full body |
-| [`pipelining.py`](python/pipelining.py) | Why buffered pipelined requests pause until the preceding response finishes |
-| [`zero_copy_body.py`](python/zero_copy_body.py) | A file-region proxy and `socket.sendfile()` on the way out, `socket.recv_into()` with a reused buffer on the way in |
-| [`websocket_upgrade.py`](python/websocket_upgrade.py) | WebSocket handshake validation, HTTP 101, `trailing_data`, and wsproto ownership after handoff |
-| [`asyncio_server.py`](python/asyncio_server.py) | A real asynchronous server loop with back-pressure, timeouts, limits, errors, keep-alive, and shutdown |
+| Example | Page | What it teaches |
+| --- | --- | --- |
+| [`first_client.py`](python/first_client.py) | [Your first request](../docs/en/learn/first-request.md) | Serialize one client request and turn a complete response into events |
+| [`round_trip.py`](python/round_trip.py) | [A client/server round trip](../docs/en/learn/round-trip.md) | Request, `Data`, `EndOfMessage`, response, and keep-alive reuse over a synchronous byte stream |
+| [`streaming_body.py`](python/streaming_body.py) | [Stream a message body](../docs/en/learn/streaming-body.md) | Incremental body consumption, chunked framing, and trailers without collecting the full body |
+| [`asyncio_server.py`](python/asyncio_server.py) | [Serve with asyncio](../docs/en/guides/asyncio-server.md) | A real asynchronous server loop with back-pressure, timeouts, limits, errors, keep-alive, and shutdown |
+| [`pipelining.py`](python/pipelining.py) | [Reuse a connection](../docs/en/guides/connection-reuse.md) | Why buffered pipelined requests pause until the preceding response finishes |
+| [`zero_copy_body.py`](python/zero_copy_body.py) | [Passthrough writes](../docs/en/advanced/passthrough-writes.md) | A file-region proxy and `socket.sendfile()` on the way out, `socket.recv_into()` with a reused buffer on the way in |
+| [`websocket_upgrade.py`](python/websocket_upgrade.py) | [Protocol handoff](../docs/en/advanced/protocol-handoff.md) | WebSocket handshake validation, HTTP 101, `trailing_data`, and wsproto ownership after handoff |
+
+The `# --8<--` comments mark the parts of a program that the pages show
+separately; they do not change what the program does.
 
 Read the files in this order if h11r is new to you. If you already have a
 transport adapter, jump directly to the protocol behavior you need.
