@@ -1,7 +1,6 @@
 ---
 title: 更新日志
 description: h11r 更新日志。
-source_commit: cd5b989
 ---
 
 !!! info "说明"

@@ -1,7 +1,6 @@
 ---
 title: 用 asyncio 提供服务
 description: 把服务器端 Connection 接到 asyncio 流 API 上，处理背压、100 Continue、主体大小限制、超时、协议错误和长连接。
-source_commit: cd5b989
 ---
 
 # 用 asyncio 提供服务

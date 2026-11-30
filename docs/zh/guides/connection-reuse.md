@@ -1,7 +1,6 @@
 ---
 title: 复用连接
 description: 在一条连接上承载多次交换，判断何时允许复用，并按顺序应答流水线请求。
-source_commit: cd5b989
 ---
 
 # 复用连接

@@ -1,7 +1,6 @@
 ---
 title: 协议移交
 description: 接受 HTTP/1.1 到 WebSocket 的 Upgrade，把连接连同已经到达的字节交给 wsproto。
-source_commit: cd5b989
 ---
 
 # 协议移交

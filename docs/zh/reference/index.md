@@ -1,7 +1,6 @@
 ---
 title: 概览
 description: h11r 的公开 Python API，按任务组织。
-source_commit: cd5b989
 ---
 
 # API 参考

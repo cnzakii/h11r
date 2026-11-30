@@ -1,7 +1,6 @@
 ---
 title: Connection
 description: HTTP/1.1 连接对象及其角色和状态。
-source_commit: cd5b989
 ---
 
 # Connection

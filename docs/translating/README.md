@@ -95,8 +95,7 @@ diff <(v docs/en/<path>.md) <(v docs/<lang>/<path>.md)
 ## Page rules
 
 - **Front matter**: translate `title`, which names the page in the
-  navigation, and `description`. Add `source_commit` (see
-  [Keep translations in sync](#keep-translations-in-sync)).
+  navigation, and `description`.
 - **Heading anchors**: every heading below the page title carries the anchor
   that the English heading generates, so all languages share anchors:
   `## <translated heading> {#before-you-start}`. Without an explicit anchor, a
@@ -120,41 +119,38 @@ diff <(v docs/en/<path>.md) <(v docs/<lang>/<path>.md)
 
 ## Keep translations in sync
 
-Every translated page records the English commit it was last fully synced
-with:
-
-```yaml
----
-description: ...
-source_commit: 1a2b3c4
----
-```
-
-To list English changes the page has not caught up with:
-
-```console
-git log --oneline <source_commit>..HEAD -- docs/en/<path>.md
-```
-
-A pull request that changes an English page should update its translations
-and their `source_commit`. If it cannot, it keeps `source_commit` as it was and
-puts a lag banner under the page title, written in the page's language:
+A pull request that changes an English page updates its translations in the
+same pull request, and review reads the two side by side. If it cannot, it
+puts a lag banner under the translated page's title, written in the page's
+language:
 
 ```markdown
 !!! warning "<translation is out of date>"
     <This page lags behind the [English original](/<path>/); the English page is authoritative.>
 ```
 
-Once the page has caught up, remove the banner and update `source_commit`. A
-new English page gets an English copy with the banner straight away, so the
-switcher never leads to a missing page.
+Once the page has caught up, remove the banner. A new English page gets an
+English copy with the banner straight away, so the switcher never leads to a
+missing page.
+
+To find English changes a translated page may have missed, list the commits
+to the English page since the translation last changed:
+
+```console
+p=guides/events.md
+git log --oneline "$(git log -1 --format=%H -- docs/<lang>/$p)"..HEAD -- docs/en/$p
+```
+
+No output means the English page has not changed since. A pull request that
+changes both pages leaves no output once it is merged, however it is merged.
 
 ## Review
 
 - Every new or changed translation is reviewed by a reader fluent in the
   language who also checks it against the English.
-- The reviewer checks that the path and anchors match the English page, that
-  `source_commit` is set, that the verbatim-parts `diff` above prints nothing,
-  that the glossary was followed, and that both builds report no issues.
+- The reviewer checks that every changed English page has its translations
+  updated or bannered, that the path and anchors match the English page, that
+  the verbatim-parts `diff` above prints nothing, that the glossary was
+  followed, and that both builds report no issues.
 - Fix a meaning error in the same pull request. A matter of style that the
   language guide does not settle goes into that guide first.

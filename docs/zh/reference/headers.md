@@ -1,7 +1,6 @@
 ---
 title: 标头
 description: 标头字段和尾部字段，以及发送方法接受的字段输入。
-source_commit: cd5b989
 ---
 
 # 标头

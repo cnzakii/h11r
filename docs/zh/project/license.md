@@ -1,7 +1,6 @@
 ---
 title: 许可证
 description: h11r 许可证。
-source_commit: cd5b989
 ---
 
 # 许可证

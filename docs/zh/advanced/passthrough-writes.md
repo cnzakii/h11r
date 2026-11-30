@@ -1,7 +1,6 @@
 ---
 title: 直通写入
 description: 发送文件区段之类的主体对象而不经 h11r 复制，并把数据接收到一个复用的缓冲区里。
-source_commit: cd5b989
 ---
 
 # 直通写入

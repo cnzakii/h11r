@@ -1,7 +1,6 @@
 ---
 title: 安全
 description: h11r 安全策略。
-source_commit: cd5b989
 ---
 
 !!! info "说明"
