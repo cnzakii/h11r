@@ -1,7 +1,6 @@
 ---
 title: 事件
 description: Connection.next_event() 返回的事件和接收状态。
-source_commit: cd5b989
 ---
 
 # 事件

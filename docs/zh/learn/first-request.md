@@ -1,7 +1,6 @@
 ---
 title: 第一个请求
 description: 安装 h11r，然后构造一个 HTTP/1.1 请求的字节，并把响应转换为事件。
-source_commit: cd5b989
 ---
 
 # 发送第一个 HTTP/1.1 请求

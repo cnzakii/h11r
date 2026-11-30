@@ -1,7 +1,6 @@
 ---
 title: 错误
 description: h11r 抛出的异常及其含义。
-source_commit: cd5b989
 ---
 
 # 错误

@@ -1,7 +1,6 @@
 ---
 title: 概览
 description: 快速、类型完备的 Sans-I/O HTTP/1.1 Python 库，内核用 Rust 实现。
-source_commit: cd5b989
 hide:
   - navigation
   - toc

@@ -1,7 +1,6 @@
 ---
 title: 处理事件
 description: next_event() 会返回什么、按什么顺序返回，以及每种事件和接收状态要求你的程序做什么。
-source_commit: cd5b989
 ---
 
 # 处理事件
