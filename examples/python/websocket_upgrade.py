@@ -1,7 +1,8 @@
 """Hand an upgraded HTTP/1.1 connection from h11r to wsproto.
 
 h11r owns the HTTP request, the 101 response, and the exact byte where HTTP
-ends. wsproto owns every WebSocket frame after that boundary. Fixed byte strings
+ends, which it reports with a ``ProtocolSwitched`` event. wsproto owns every
+WebSocket frame after that boundary. Fixed byte strings
 stand in for transport reads and writes so the handoff remains the focus.
 
 This example validates the essential WebSocket request fields. A production
@@ -70,7 +71,7 @@ def websocket_accept(request: h11r.Request) -> bytes:
 def next_supplied_event(connection: h11r.Connection) -> object:
     """Return the next event when the complete input is already supplied."""
     event = connection.next_event()
-    if event is h11r.ReceiveStatus.NEED_DATA:
+    if event is h11r.NEED_DATA:
         raise RuntimeError("the example did not supply enough transport bytes")
     return event
 
@@ -99,14 +100,16 @@ def main() -> None:
     server_http.receive_data(request_wire)
     request = next_supplied_event(server_http)
     message_end = next_supplied_event(server_http)
-    boundary = next_supplied_event(server_http)
+    wait = next_supplied_event(server_http)
 
     if not isinstance(request, h11r.Request):
         raise RuntimeError(f"expected Request, got {request!r}")
     if not isinstance(message_end, h11r.EndOfMessage):
         raise RuntimeError(f"expected EndOfMessage, got {message_end!r}")
-    if boundary is not h11r.ReceiveStatus.PAUSED:
-        raise RuntimeError(f"expected Upgrade boundary, got {boundary!r}")
+    # The request proposed a switch, so h11r reads no further until the
+    # server answers: with a 101 to accept, or a final response to decline.
+    if wait is not h11r.NEED_RESPONSE:
+        raise RuntimeError(f"expected to owe the Upgrade answer, got {wait!r}")
     # --8<-- [end:boundary]
 
     accept = websocket_accept(request)
@@ -120,17 +123,24 @@ def main() -> None:
             ("Upgrade", "websocket"),
             ("Sec-WebSocket-Accept", accept),
         ],
-        reason="Switching Protocols",
     )
+
+    # HTTP is over for the server too. Its last event hands over whatever the
+    # client sent after its request, which wsproto has to see first.
+    match server_http.next_event():
+        case h11r.ProtocolSwitched(trailing_data):
+            server_websocket = WebSocketConnection(
+                ConnectionType.SERVER, trailing_data=trailing_data
+            )
+        case other:
+            raise RuntimeError(f"expected ProtocolSwitched, got {other!r}")
     # --8<-- [end:switch]
 
     # The first WebSocket frame can arrive in the same read as the HTTP 101.
-    server_websocket = WebSocketConnection(ConnectionType.SERVER)
     welcome_frame = server_websocket.send(TextMessage(data="welcome"))
     client_http.receive_data(switch_wire + welcome_frame)
 
     switch = next_supplied_event(client_http)
-    boundary = next_supplied_event(client_http)
     if not isinstance(switch, h11r.InformationalResponse):
         raise RuntimeError(f"expected 101 response, got {switch!r}")
     if switch.status_code != 101:
@@ -142,19 +152,19 @@ def main() -> None:
         switch, "Upgrade", b"websocket"
     ):
         raise ValueError("server did not confirm the WebSocket upgrade")
-    if boundary is not h11r.ReceiveStatus.PAUSED:
-        raise RuntimeError(f"expected switch boundary, got {boundary!r}")
 
     # --8<-- [start:handoff]
-    # Give retained post-HTTP bytes to wsproto before another transport read.
-    trailing_data, transport_closed = client_http.trailing_data
-    if transport_closed:
-        raise ConnectionError("transport closed at the Upgrade boundary")
-
-    client_websocket = WebSocketConnection(
-        ConnectionType.CLIENT,
-        trailing_data=trailing_data,
-    )
+    # ProtocolSwitched is the last HTTP event. It carries the bytes received
+    # after the 101, which wsproto must see before another transport read.
+    match next_supplied_event(client_http):
+        case h11r.ProtocolSwitched(trailing_data, eof=False):
+            client_websocket = WebSocketConnection(
+                ConnectionType.CLIENT, trailing_data=trailing_data
+            )
+        case h11r.ProtocolSwitched():
+            raise ConnectionError("transport closed at the Upgrade boundary")
+        case other:
+            raise RuntimeError(f"expected ProtocolSwitched, got {other!r}")
     events = list(client_websocket.events())
     # --8<-- [end:handoff]
     if len(events) != 1 or not isinstance(events[0], TextMessage):

@@ -72,6 +72,12 @@ jobs:
         with:
           tool: cargo-fuzz@0.13.1
       - run: make fuzz
+      - if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-artifacts
+          path: fuzz/artifacts/
+          if-no-files-found: ignore
 
   test:
     # Without a version, uv uses .python-version.
@@ -81,6 +87,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # Every Python on Linux x86_64; each include entry adds one job on the
+        # development Python for another platform.
         os: [ubuntu-24.04]
         python-version: ["3.11", "3.12", "3.13", "3.14", "3.14t", "3.15", "3.15t"]
         include:
@@ -103,6 +111,18 @@ jobs:
       # The runner images provide curl and Node.js, the interop peers.
       - run: uv sync --locked --no-dev --all-packages --group test
       - run: uv run --no-sync pytest
+
+  docs:
+    name: Documentation
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      # The strict build of every language, as `make docs`; no Rust is built.
+      - run: make docs
 
   # The musllinux wheels' platform, in Alpine.
   musllinux:
@@ -200,7 +220,7 @@ jobs:
   required:
     name: Required checks
     if: always()
-    needs: [lint, rust, fuzz, test, musllinux, package, coverage]
+    needs: [lint, rust, fuzz, test, docs, musllinux, package, coverage]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:

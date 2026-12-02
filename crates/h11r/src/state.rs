@@ -38,7 +38,9 @@ impl Role {
 /// Observable lifecycle state of one HTTP/1 protocol actor.
 ///
 /// Client and server share the enum, but each role reaches only the states
-/// meaningful to its half of the exchange.
+/// meaningful to its half of the exchange. The states are a diagnostic view:
+/// events, the two waits and [`crate::Connection::keep_alive`] drive a
+/// connection.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum State {
     /// Ready for a new request or, on a server, an early error response.
@@ -47,7 +49,8 @@ pub enum State {
     SendResponse,
     /// The actor may send or receive body data followed by end-of-message.
     SendBody,
-    /// The actor finished its message and the connection may be reusable.
+    /// The actor finished its message while the other has not. Once both
+    /// finish on a connection that persists, both are [`State::Idle`] again.
     Done,
     /// The client finished a request that proposed a protocol switch.
     MightSwitchProtocol,
@@ -187,13 +190,6 @@ impl ConnectionState {
                 }
             }
             (Role::Server, StateEvent::Response) => {
-                // RFC 9931 Section 8 requires a rejected CONNECT to close by
-                // default; this state layer has no external trusted-client
-                // policy that could opt out of that mitigation.
-                // https://www.rfc-editor.org/rfc/rfc9931.html#section-8
-                if next.proposals.contains(SwitchKind::Connect) {
-                    next.keep_alive = false;
-                }
                 // An ordinary final response denies every pending switch. A
                 // response before a valid Request is also a close-only path.
                 next.proposals = SwitchProposals::NONE;
@@ -232,16 +228,17 @@ impl ConnectionState {
         self.stabilize();
     }
 
-    pub(crate) fn start_next_cycle(&mut self) -> Result<(), InvalidTransition> {
-        if self.client != State::Done
-            || self.server != State::Done
-            || !self.keep_alive
-            || !self.proposals.is_empty()
-        {
-            return Err(InvalidTransition);
+    /// Returns both actors to [`State::Idle`] and whether it did: only once
+    /// both messages are done, reuse holds and no switch is pending.
+    pub(crate) fn try_reset_cycle(&mut self) -> bool {
+        let done = self.client == State::Done
+            && self.server == State::Done
+            && self.keep_alive
+            && self.proposals.is_empty();
+        if done {
+            *self = Self::new();
         }
-        *self = Self::new();
-        Ok(())
+        done
     }
 
     // Resolve coupled rules to a fixed point. Switching must win over closing.
@@ -262,6 +259,19 @@ impl ConnectionState {
                 self.proposals = SwitchProposals::NONE;
             }
 
+            // HTTP cannot continue once either actor closed, failed, or
+            // switched protocols, so `keep_alive` alone decides reuse.
+            // Two compares rather than an array scan keep this inlined.
+            let over = |state| {
+                matches!(
+                    state,
+                    State::Closed | State::Error | State::SwitchedProtocol
+                )
+            };
+            if over(self.client) || over(self.server) {
+                self.keep_alive = false;
+            }
+
             // Disabled keep-alive affects an actor only after its message ends.
             if !self.keep_alive {
                 if self.client == State::Done {
@@ -278,7 +288,7 @@ impl ConnectionState {
                 (State::Closed, State::Done | State::Idle) | (State::Error, State::Done) => {
                     self.server = State::MustClose
                 }
-                (State::Done | State::Idle, State::Closed) | (State::Done, State::Error) => {
+                (State::Done | State::Idle, State::Closed | State::Error) => {
                     self.client = State::MustClose
                 }
                 _ => {}
@@ -292,66 +302,53 @@ impl ConnectionState {
 }
 
 // Event-triggered transitions affect one role. Cross-region effects are
-// committed by `process_event` and converged by `stabilize`.
+// committed by `process_event` and converged by `stabilize`. A state accepts
+// only the events listed for it; any other is invalid.
 fn direct_transition(role: Role, state: State, event: StateEvent) -> Option<State> {
     match role {
         Role::Client => match state {
             State::Idle => match event {
                 StateEvent::Request(_) => Some(State::SendBody),
                 StateEvent::ConnectionClosed => Some(State::Closed),
-                event => reject(event),
+                _ => None,
             },
             State::SendBody => match event {
                 StateEvent::Data => Some(State::SendBody),
                 StateEvent::EndOfMessage => Some(State::Done),
-                event => reject(event),
+                _ => None,
             },
             State::Done | State::MustClose | State::Closed => match event {
                 StateEvent::ConnectionClosed => Some(State::Closed),
-                event => reject(event),
+                _ => None,
             },
             State::SendResponse
             | State::MightSwitchProtocol
             | State::SwitchedProtocol
-            | State::Error => reject(event),
+            | State::Error => None,
         },
         Role::Server => match state {
             State::Idle => match event {
                 StateEvent::Response => Some(State::SendBody),
                 StateEvent::ConnectionClosed => Some(State::Closed),
-                event => reject(event),
+                _ => None,
             },
             State::SendResponse => match event {
                 StateEvent::InformationalResponse => Some(State::SendResponse),
                 StateEvent::Response => Some(State::SendBody),
                 StateEvent::ProtocolSwitch(_) => Some(State::SwitchedProtocol),
-                event => reject(event),
+                _ => None,
             },
             State::SendBody => match event {
                 StateEvent::Data => Some(State::SendBody),
                 StateEvent::EndOfMessage => Some(State::Done),
-                event => reject(event),
+                _ => None,
             },
             State::Done | State::MustClose | State::Closed => match event {
                 StateEvent::ConnectionClosed => Some(State::Closed),
-                event => reject(event),
+                _ => None,
             },
-            State::MightSwitchProtocol | State::SwitchedProtocol | State::Error => reject(event),
+            State::MightSwitchProtocol | State::SwitchedProtocol | State::Error => None,
         },
-    }
-}
-
-// One exhaustive rejection point keeps new events compiler-visible without
-// spelling every invalid state/event pair.
-fn reject(event: StateEvent) -> Option<State> {
-    match event {
-        StateEvent::Request(_)
-        | StateEvent::InformationalResponse
-        | StateEvent::Response
-        | StateEvent::Data
-        | StateEvent::EndOfMessage
-        | StateEvent::ProtocolSwitch(_)
-        | StateEvent::ConnectionClosed => None,
     }
 }
 
@@ -472,7 +469,7 @@ mod tests {
             .unwrap();
 
         assert_eq!((state.client, state.server), (State::Done, State::Done));
-        state.start_next_cycle().unwrap();
+        assert!(state.try_reset_cycle());
         assert_eq!(state, ConnectionState::new());
     }
 
@@ -515,7 +512,7 @@ mod tests {
             .process_event(Role::Server, Event::EndOfMessage)
             .unwrap();
         assert_eq!(state.server, State::MustClose);
-        assert_eq!(state.start_next_cycle(), Err(InvalidTransition));
+        assert!(!state.try_reset_cycle());
     }
 
     // RFC 9110 Sections 7.8 and 9.3.6: only a switch proposed by the request

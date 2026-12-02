@@ -97,9 +97,10 @@ in the order the calls returned them.
 --8<-- "examples/python/first_client.py:response"
 ```
 
-`receive_data()` takes bytes that arrived from the peer. The status line, the
-header fields and the empty line form the response head; `Content-Length: 17`
-says the body is the next 17 bytes
+The response here is a fixed byte string that an iterator hands out on
+request, standing in for a socket. The status line, the header fields and the
+empty line form the response head; `Content-Length: 17` says the body is the
+next 17 bytes
 ([RFC 9112 §6.3](https://www.rfc-editor.org/rfc/rfc9112#section-6.3)).
 
 ## Read the events
@@ -114,12 +115,18 @@ when the response is complete. A body can arrive as any number of `Data`
 events, so the program collects them until `EndOfMessage`. Events support
 `match` on their fields.
 
+`h11r.NEED_DATA` means h11r holds no complete event, so the program
+reads from the transport and passes what it got to `receive_data()`. It is
+the only point at which a client reads. An empty read marks end of file, after
+which h11r reports `ConnectionClosed`, or an error if the response was cut
+short.
+
 ## Recap
 
 - One `Connection` per side, created for its `Role`.
 - `send_request()` and `end_of_message()` return the bytes to write.
 - Bytes you read go to `receive_data()`, and `next_event()` tells you what they
-  meant.
+  meant. Read again only on `NEED_DATA`.
 
 ## Next steps
 

@@ -90,7 +90,7 @@ Each term belongs to one tier. The glossary marks the tier as 译, 注 or 留.
 | chunk extension / chunk-size line | 分块扩展 / 分块长度行 | 译 | RFC 9112 §7.1 |
 | persistent connection / keep-alive | 长连接 | 注 | [MDN][mdn-conn]: 长连接, also called a keep-alive connection. `keep_alive` and `Connection: keep-alive` stay code |
 | connection reuse | 连接复用 | 译 | |
-| cycle (one exchange on a connection) | 周期 | 译 | h11r's term; `start_next_cycle()` stays code |
+| cycle (one exchange on a connection) | 周期 | 译 | h11r's term |
 | pipelining | 流水线 | 注 | [MDN][mdn-conn]: HTTP 流水线 |
 | protocol upgrade / switch protocols | 协议升级 / 切换协议 | 译 | [MDN][mdn-upgrade]. The `Upgrade` field and `101 Switching Protocols` stay English |
 | protocol handoff | 协议移交 | 译 | Handing the connection to the next protocol |
@@ -102,7 +102,7 @@ Each term belongs to one tier. The glossary marks the tier as 译, 注 or 留.
 | truncated message | 不完整的消息 | 译 | RFC 9112 §8: incomplete message |
 | passthrough write | 直通写入 | 译 | Writing the caller's own body object |
 | zero-copy | 零拷贝 | 译 | |
-| receive status | 接收状态 | 译 | `ReceiveStatus`, `NEED_DATA` and `PAUSED` stay code |
+| wait (a `next_event()` result that is not an event) | 等待 | 译 | `ReceiveStatus`, `NEED_DATA` and `NEED_RESPONSE` stay code |
 | protocol error | 协议错误 | 译 | The exception classes stay code |
 
 ### Python and the binding

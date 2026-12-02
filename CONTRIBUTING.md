@@ -47,13 +47,14 @@ UV_PYTHON=3.14t make test-python
 ```
 
 CI runs the same checks and adds what a laptop cannot: the tests on every
-supported Python and platform (CPython 3.11 through 3.15, free-threaded 3.14t
-and 3.15t, on Linux, macOS and Windows, each on x86_64 and Arm64), in Alpine
-for the musllinux wheels, the Rust tests on stable and on the minimum
-supported Rust version, a fuzzing smoke run (`make fuzz`, see
-[fuzz/README.md](fuzz/README.md)), coverage floors for Rust and Python, and a
-wheel rebuilt from the sdist. Changes to the build or the version also build
-and test every release wheel.
+supported Python (CPython 3.11 through 3.15, free-threaded 3.14t and 3.15t)
+on Linux x86_64, and on the development interpreter on Linux, macOS and
+Windows, each on x86_64 and Arm64, in Alpine for the musllinux wheels, the
+Rust tests on stable and on the minimum supported Rust version, a fuzzing
+smoke run (`make fuzz`, see
+[fuzz/README.md ↗](https://github.com/cnzakii/h11r/blob/main/fuzz/README.md)),
+coverage floors for Rust and Python, and a wheel rebuilt from the sdist.
+Changes to the build or the version also build and test every release wheel.
 
 The coverage floors, `fail_under` in `pyproject.toml` for the Python package
 and `--fail-under-lines` in the Makefile's `coverage` target for Rust, are
@@ -69,7 +70,7 @@ type stubs, documentation and native behavior synchronized.
 
 The site is built with Zensical from `zensical.toml`. English pages live in
 `docs/en` and are the source; every other language mirrors them page for page
-under `docs/<lang>`, as [docs/translating/README.md](docs/translating/README.md)
+under `docs/<lang>`, as [docs/translating/README.md ↗](https://github.com/cnzakii/h11r/blob/main/docs/translating/README.md)
 describes. The API reference is generated from the type stubs, which hold the
 public docstrings of the compiled extension, so the docs build never compiles
 Rust. `docs/griffe_stub_overloads.py` documents overloads that have no

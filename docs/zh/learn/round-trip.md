@@ -59,7 +59,7 @@ connection is ready for another request
 --8<-- "examples/python/round_trip.py:next_event"
 ```
 
-先向 h11r 要事件，再读套接字。一次 `recv()` 可能已经带来了好几个事件，这时再去读，可能会一直阻塞。`ReceiveStatus.NEED_DATA` 表示缓冲区里没有完整的事件，只有这时辅助函数才去读取。
+先向 h11r 要事件，再读套接字。一次 `recv()` 可能已经带来了好几个事件，这时再去读，可能会一直阻塞。`h11r.NEED_DATA` 表示缓冲区里没有完整的事件，只有这时辅助函数才去读取。
 
 对端关闭时，`recv()` 返回 `b""`。把它交给 `receive_data()`，h11r 就能区分正常关闭和被截断的消息。
 
@@ -71,7 +71,7 @@ connection is ready for another request
 
 服务器先看到 `Request`，然后是任意多个 `Data` 事件，最后是 `EndOfMessage`。`Data` 事件的个数取决于传输层如何切分字节，所以服务器一直收集主体，直到 `EndOfMessage`。`ConnectionClosed` 表示客户端在请求结束前就关闭了连接。
 
-`PAUSED` 是另一种 `ReceiveStatus`：在请求或响应的结尾，h11r 会停下来，直到当前交换完成为止，再多的字节也无法让它继续。[复用连接](../guides/connection-reuse.md)展示了它出现的场合。
+`NEED_DATA` 是两种等待之一。另一种是 `NEED_RESPONSE`，它告诉服务器要先把响应发完，之后才会有新的事件；[复用连接](../guides/connection-reuse.md)展示了它出现的场合。
 
 ## 发送响应 {#send-the-response}
 
@@ -95,7 +95,7 @@ connection is ready for another request
 --8<-- "examples/python/round_trip.py:reuse"
 ```
 
-一条 HTTP/1.1 连接可以依次承载多个请求和响应（[RFC 9112 第 9.3 节](https://www.rfc-editor.org/rfc/rfc9112#section-9.3)）。请求和响应都完成后，`start_next_cycle()` 让两端回到 `State.IDLE`；套接字保持打开。
+一条 HTTP/1.1 连接可以依次承载多个请求和响应（[RFC 9112 第 9.3 节](https://www.rfc-editor.org/rfc/rfc9112#section-9.3)）。请求和响应都完成后，两端各自就已经为下一次交换做好了准备；套接字保持打开。`keep_alive` 表示这次交换是否允许复用，发送下一个请求之前先检查它。
 
 想看主体如何传递，可以修改请求中高亮的两行，改为发送 `b"hello"`，并把 `Content-Length` 改成 `5`：
 
@@ -110,7 +110,7 @@ connection is ready for another request
 - 先调用 `next_event()`，只在 `NEED_DATA` 时读取传输层。
 - 传输层读到文件结束（EOF）时，把 `b""` 交给 `receive_data()`。
 - 主体可能分成任意多个 `Data` 事件送达；`EndOfMessage` 表示消息结束。
-- 两条消息都完成后，`start_next_cycle()` 复用连接。
+- 两条消息都完成且 `keep_alive` 为真时，连接就可以承载下一个请求。
 
 ## 下一步 {#next-steps}
 

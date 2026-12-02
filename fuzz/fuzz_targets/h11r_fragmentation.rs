@@ -13,6 +13,10 @@ fn run(role: Role, control: u8, wire: &[u8], chunk_size: usize) -> Outcome {
     let mut terminal = Terminal::Complete;
 
     for chunk in wire.chunks(chunk_size) {
+        if let Terminal::Switched(trailing) = &mut terminal {
+            trailing.extend_from_slice(chunk);
+            continue;
+        }
         connection.receive_data(chunk).unwrap();
         terminal = poll(
             &mut connection,
@@ -46,6 +50,10 @@ fn run_holding(role: Role, control: u8, wire: &[u8], chunk_size: usize) -> Outco
     let budget = wire.len().saturating_mul(2).saturating_add(MAX_EVENTS);
 
     for chunk in wire.chunks(chunk_size) {
+        if let Terminal::Switched(trailing) = &mut terminal {
+            trailing.extend_from_slice(chunk);
+            continue;
+        }
         if connection.hold_body_data(chunk.len()) {
             connection.next_event_in_place(chunk.len()).unwrap();
             body.extend_from_slice(chunk);
@@ -103,11 +111,11 @@ fuzz_target!(|input: &[u8]| {
 
     for other in [&fragmented, &eof_first] {
         assert_eq!(whole.terminal, other.terminal);
-        if whole.terminal == Terminal::Complete {
+        if !matches!(whole.terminal, Terminal::Error { .. }) {
             assert_eq!(whole.events, other.events);
             assert_eq!(whole.body, other.body);
             assert_eq!(whole.states, other.states);
-            assert_eq!(whole.trailing, other.trailing);
+            assert_eq!(whole.buffered, other.buffered);
         }
     }
 });

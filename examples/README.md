@@ -41,11 +41,19 @@ receiving follows another rule:
 3. Read the transport again only after `NEED_DATA`.
 
 Push-style adapters instead feed bytes from their receive callback, drain
-events, and pause transport reading on `PAUSED` until HTTP can advance again.
+events, and pause transport reading on `NEED_RESPONSE` until the response has
+been sent.
 
-`PAUSED` is different from `NEED_DATA`: reading more bytes cannot advance the
-HTTP state. Finish the current response and call `start_next_cycle()`, or hand
-the transport to the selected protocol after a successful Upgrade.
+`NEED_RESPONSE` is different from `NEED_DATA`: reading more bytes cannot
+help. A server sees it when the request is complete and its response is not,
+either because a pipelined request is already buffered or because the request
+proposed an Upgrade or CONNECT switch. Finish the response; the next request
+or the `ProtocolSwitched` event follows.
+
+Nothing resets a connection between exchanges. Once both messages are
+complete and `keep_alive` is true, it is ready for the next request. After
+`ConnectionClosed` or `ProtocolSwitched`, HTTP is over and `next_event()`
+raises `LocalProtocolError`.
 
 When a transport read returns `b""`, pass that empty value to `receive_data()`.
 This lets h11r distinguish a clean close from a truncated HTTP message.
@@ -58,9 +66,9 @@ This lets h11r distinguish a clean close from a truncated HTTP message.
 | [`round_trip.py`](python/round_trip.py) | [A client/server round trip](../docs/en/learn/round-trip.md) | Request, `Data`, `EndOfMessage`, response, and keep-alive reuse over a synchronous byte stream |
 | [`streaming_body.py`](python/streaming_body.py) | [Stream a message body](../docs/en/learn/streaming-body.md) | Incremental body consumption, chunked framing, and trailers without collecting the full body |
 | [`asyncio_server.py`](python/asyncio_server.py) | [Serve with asyncio](../docs/en/guides/asyncio-server.md) | A real asynchronous server loop with back-pressure, timeouts, limits, errors, keep-alive, and shutdown |
-| [`pipelining.py`](python/pipelining.py) | [Reuse a connection](../docs/en/guides/connection-reuse.md) | Why buffered pipelined requests pause until the preceding response finishes |
-| [`zero_copy_body.py`](python/zero_copy_body.py) | [Passthrough writes](../docs/en/advanced/passthrough-writes.md) | A file-region proxy and `socket.sendfile()` on the way out, `socket.recv_into()` with a reused buffer on the way in |
-| [`websocket_upgrade.py`](python/websocket_upgrade.py) | [Protocol handoff](../docs/en/advanced/protocol-handoff.md) | WebSocket handshake validation, HTTP 101, `trailing_data`, and wsproto ownership after handoff |
+| [`pipelining.py`](python/pipelining.py) | [Reuse a connection](../docs/en/guides/connection-reuse.md) | Why a buffered pipelined request waits behind `NEED_RESPONSE` until the preceding response finishes |
+| [`zero_copy_body.py`](python/zero_copy_body.py) | [Passthrough writes](../docs/en/advanced/passthrough-writes.md) | A file-region proxy and `socket.sendfile()` on the way out, plain `socket.recv()` bytes passed in without a copy on the way in |
+| [`websocket_upgrade.py`](python/websocket_upgrade.py) | [Protocol handoff](../docs/en/advanced/protocol-handoff.md) | WebSocket handshake validation, HTTP 101, `ProtocolSwitched`, and wsproto ownership after handoff |
 
 The `# --8<--` comments mark the parts of a program that the pages show
 separately; they do not change what the program does.
@@ -126,10 +134,9 @@ The example is organized by ownership:
 2. `write()` pairs transport writes with `drain()`, allowing a slow peer to
    apply back-pressure to that connection task.
 3. `read_request()` handles request events, body fragments, EOF, the body
-   limit, and `Expect: 100-continue`.
+   limit (checked before `100 Continue`), and `Expect: 100-continue`.
 4. `handle_connection()` owns lifecycle policy: route a request, send its
-   response, decide whether reuse is legal, and only then call
-   `start_next_cycle()` to release a pipelined request.
+   response, and read the next request only while `keep_alive` allows reuse.
 5. `asyncio.start_server()` creates a separate task and h11r state machine for
    each accepted connection.
 
@@ -141,7 +148,7 @@ of accumulating them as this small router does.
 ## Correctness
 
 The public examples use normal event dispatch and explicit error handling;
-they do not contain test assertions. Automated tests execute every focused
+they do not contain `assert` statements. Automated tests execute every focused
 example and exercise the asyncio server over a real loopback TCP connection,
 including `100 Continue`, keep-alive, HEAD, a 404 response, and malformed input.
 

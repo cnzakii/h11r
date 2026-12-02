@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import re
 import runpy
 from pathlib import Path
@@ -86,7 +87,7 @@ async def next_async_event(
 ) -> object:
     while True:
         event = connection.next_event()
-        if event is h11r.ReceiveStatus.NEED_DATA:
+        if event is h11r.NEED_DATA:
             connection.receive_data(await reader.read(64 * 1024))
             continue
         return event
@@ -113,8 +114,8 @@ async def receive_final_response(
             return response, bytes(body)
         elif isinstance(event, h11r.ConnectionClosed):
             raise ConnectionError("server closed before finishing the response")
-        elif event is h11r.ReceiveStatus.PAUSED:
-            raise RuntimeError("client paused before the response completed")
+        else:
+            raise RuntimeError(f"unexpected response event: {event!r}")
 
 
 def test_asyncio_server_runs_complete_connection_flow() -> None:
@@ -154,7 +155,6 @@ def test_asyncio_server_runs_complete_connection_flow() -> None:
             assert response.status_code == 200
             assert body == b"hello"
 
-            client.start_next_cycle()
             writer.write(
                 client.send_request("GET", "/missing", [("Host", "example.test")])
                 + client.end_of_message()
@@ -164,7 +164,6 @@ def test_asyncio_server_runs_complete_connection_flow() -> None:
             assert response.status_code == 404
             assert body == b"not found\n"
 
-            client.start_next_cycle()
             writer.write(
                 client.send_request("HEAD", "/", [("Host", "example.test")])
                 + client.end_of_message()
@@ -175,7 +174,6 @@ def test_asyncio_server_runs_complete_connection_flow() -> None:
             assert body == b""
             assert (b"Content-Length", b"42") in response.headers
 
-            client.start_next_cycle()
             writer.write(
                 client.send_request("PUT", "/", [("Host", "example.test")])
                 + client.end_of_message()
@@ -199,21 +197,47 @@ def test_asyncio_server_runs_complete_connection_flow() -> None:
             bad_writer.close()
             await bad_writer.wait_closed()
 
-            # However the upload is segmented, the 413 announces the close.
-            limit = namespace["MAX_REQUEST_BODY"]
-            big_reader, big_writer = await asyncio.open_connection("127.0.0.1", port)
-            big_writer.write(
+            # RFC 9110 Section 8.6: a list of identical Content-Length values
+            # is one length, which the server reads from content_length.
+            dup_reader, dup_writer = await asyncio.open_connection("127.0.0.1", port)
+            dup_writer.write(
                 b"POST /echo HTTP/1.1\r\nHost: example.test\r\n"
-                + f"Content-Length: {limit + 1}\r\n\r\n".encode()
-                + b"x" * (limit + 1)
+                b"Content-Length: 5, 5\r\nConnection: close\r\n\r\nhello"
             )
-            await big_writer.drain()
-            too_large = await big_reader.read()
-            # The reason phrase comes from HTTPStatus, which renamed 413 in 3.13.
-            assert too_large.startswith(b"HTTP/1.1 413 ")
-            assert b"\r\nConnection: close\r\n" in too_large
-            big_writer.close()
-            await big_writer.wait_closed()
+            await dup_writer.drain()
+            echoed = await dup_reader.read()
+            assert echoed.startswith(b"HTTP/1.1 200 OK\r\n")
+            assert echoed.endswith(b"\r\n\r\nhello")
+            dup_writer.close()
+            await dup_writer.wait_closed()
+
+            # An oversized declared length is refused before 100 Continue, and
+            # an oversized chunked upload once its data passes the limit.
+            limit = namespace["MAX_REQUEST_BODY"]
+            uploads = [
+                b"POST /echo HTTP/1.1\r\nHost: example.test\r\nExpect: 100-continue\r\n"
+                + f"Content-Length: {limit + 1}\r\n\r\n".encode(),
+                b"POST /echo HTTP/1.1\r\nHost: example.test\r\n"
+                + b"Transfer-Encoding: chunked\r\n\r\n"
+                + f"{limit + 1:x}\r\n".encode()
+                + b"x" * (limit + 1)
+                + b"\r\n0\r\n\r\n",
+            ]
+            for upload in uploads:
+                big_reader, big_writer = await asyncio.open_connection(
+                    "127.0.0.1", port
+                )
+                big_writer.write(upload)
+                # The server may close before it has read the whole upload.
+                with contextlib.suppress(ConnectionError):
+                    await big_writer.drain()
+                too_large = await big_reader.read()
+                # The reason phrase comes from HTTPStatus, which renamed 413 in 3.13.
+                assert too_large.startswith(b"HTTP/1.1 413 ")
+                assert b"\r\nConnection: close\r\n" in too_large
+                big_writer.close()
+                with contextlib.suppress(ConnectionError):
+                    await big_writer.wait_closed()
         finally:
             server.close()
             await server.wait_closed()

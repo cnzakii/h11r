@@ -6,14 +6,18 @@ import h11r._core
 
 def test_public_import_surface() -> None:
     assert h11r.__all__ == [
+        "NEED_DATA",
+        "NEED_RESPONSE",
         "Connection",
         "ConnectionClosed",
         "Data",
         "EndOfMessage",
+        "ErrorKind",
         "Headers",
         "InformationalResponse",
         "LocalProtocolError",
         "ProtocolError",
+        "ProtocolSwitched",
         "ReceiveStatus",
         "RemoteProtocolError",
         "Request",

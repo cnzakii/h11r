@@ -4,11 +4,223 @@ User-visible changes to h11r are recorded here.
 
 ## [Unreleased]
 
+The receive API is redesigned: what `next_event()` returns is either an event
+that happened once, a wait that says why there is none yet, or the end of
+HTTP on the connection.
+
+### Migrating from 0.4
+
+| 0.4 | Now |
+| --- | --- |
+| `ReceiveStatus.PAUSED` (Rust: `NextEvent::Paused`) | `ReceiveStatus.NEED_RESPONSE` (Rust: `NextEvent::NeedResponse`), returned only to a server that still owes its response |
+| `start_next_cycle()` after each exchange | Remove the call. Check `keep_alive`, then send or read the next request |
+| `PAUSED`, then `local_state is State.SWITCHED_PROTOCOL`, then `trailing_data` | The `ProtocolSwitched(trailing_data, eof)` event |
+| `PAUSED` on a client when bytes follow a response | `RemoteProtocolError` from `next_event()`, with `keep_alive` already false |
+| `ConnectionClosed` returned by every later poll | Returned once; later `next_event()` and `receive_data()` calls raise `LocalProtocolError` |
+| `State.DONE` on both sides after an exchange | `State.IDLE` on both sides, when the connection persists |
+| Rust: `next_event()` returns `Result<_, RemoteProtocolError>` | `Result<_, ProtocolError>`, an enum of `Local` and `Remote` |
+| Matching the message of a `RemoteProtocolError` | Its `kind`, an `ErrorKind` member (Rust: `kind()`) |
+| `send_response(200)` sends `HTTP/1.1 200 \r\n` | It sends `HTTP/1.1 200 OK\r\n`; pass `reason=b""` for an empty reason |
+| Rust: `Request { method, target, headers, http_version }` | `Request::new(method, target, headers)`, then assign `http_version` |
+| Rust: `Response { status, reason, headers, http_version }` | `Response::new(status, headers)`, then assign `reason` or `http_version` |
+| Rust: `StatusCode::from_u16(200).unwrap()` | `StatusCode::OK` |
+
+A server loop:
+
+```python
+# 0.4
+event = connection.next_event()
+if event is h11r.ReceiveStatus.NEED_DATA:
+    connection.receive_data(transport.recv(65536))
+elif event is h11r.ReceiveStatus.PAUSED:
+    ...  # finish the response, call start_next_cycle(), or read trailing_data
+...
+transport.sendall(connection.end_of_message())
+if connection.keep_alive:
+    connection.start_next_cycle()
+
+# Now
+match connection.next_event():
+    case h11r.NEED_DATA:
+        connection.receive_data(transport.recv(65536))
+    case h11r.NEED_RESPONSE:
+        ...  # finish the response
+    case h11r.ProtocolSwitched(trailing_data, eof):
+        ...  # HTTP is over: hand trailing_data and the transport on
+...
+transport.sendall(connection.end_of_message())
+# Nothing to reset: when keep_alive is true, poll for the next request.
+```
+
+### Added
+
+- The `ProtocolSwitched` event (Rust: `Event::ProtocolSwitched`) marks the
+  point where HTTP ends and another protocol takes the connection. Its
+  `trailing_data` holds the bytes received after the HTTP boundary and `eof`
+  says whether the transport already closed. A client receives it after a
+  `101` response or a `2xx` response to CONNECT; a server on the first poll
+  after it sent one and the request is complete. No `EndOfMessage` precedes
+  it for a CONNECT `2xx` response, whose content the tunnel replaces
+  (RFC 9110 Section 9.3.6).
+- Python: `h11r.NEED_DATA` and `h11r.NEED_RESPONSE` are the members of
+  `ReceiveStatus` under their own names, so a `match` can use
+  `case h11r.NEED_DATA:`.
+- Rust: `ProtocolError`, the error of `Connection::next_event`, holds either
+  a `LocalProtocolError` or a `RemoteProtocolError`.
+- `RemoteProtocolError.kind` (Rust: `RemoteProtocolError::kind()` and
+  `ProtocolError::kind()`) classifies a peer failure as an `ErrorKind`:
+  `MALFORMED`, `FRAMING`, `UNSUPPORTED`, `TOO_LARGE`, `TRUNCATED`,
+  `NO_RESPONSE` or `UNEXPECTED`. `NO_RESPONSE` tells a client that the server
+  closed the connection after its request and before any byte of a response,
+  as on a stale pooled connection, apart from `TRUNCATED`, a response cut
+  short. Rust's `ErrorKind` is `#[non_exhaustive]`.
+- `content_length` on received `Request`, `InformationalResponse` and
+  `Response` events (Rust: `content_length()`) is the length of the body that
+  follows, known before it is read: the `Content-Length`, or 0 for a message
+  without a body, such as a request without framing fields or a response to
+  HEAD. It is `None` for a chunked or close-delimited body and on a head the
+  caller builds, and equality does not compare it. A server can answer 413
+  before reading the body.
+- Rust: `Request::new(method, target, headers)` and
+  `Response::new(status, headers)` build HTTP/1.1 heads; the head structs
+  can no longer be built with struct literals.
+- Rust: `StatusCode` constants for every code in the IANA registry, such as
+  `StatusCode::OK` and `StatusCode::CONTENT_TOO_LARGE`.
+- Rust: `Connection::buffered_len()` is public, the counterpart of Python's
+  `buffered_nbytes`.
+- `Connection(role, transfer_encoding_overrides_content_length=True)` (Rust:
+  `Connection::transfer_encoding_overrides_content_length()`) accepts a
+  received response with both `Transfer-Encoding` and `Content-Length`, which
+  RFC 9112 Section 6.3 says "ought to be handled as an error" and which still
+  fails by default. `Transfer-Encoding` frames it and `Content-Length` is
+  ignored, whatever its value (Section 6.3 item 3), so `content_length` is
+  `None` for chunked content. `keep_alive` becomes false: the message may be
+  an attempt at response splitting, and closing costs only reuse. Go closes
+  the connection too; curl and hyper reuse it. The option is independent of
+  `lenient`, has no effect on a server connection, and an HTTP/1.0 response
+  with `Transfer-Encoding` still fails (Section 6.1).
+
 ### Changed
 
+- **Breaking:** `ReceiveStatus.PAUSED` is now `ReceiveStatus.NEED_RESPONSE`
+  (Rust: `NextEvent::Paused` is now `NextEvent::NeedResponse`), and it has one
+  meaning: the request is complete and the server still owes its response,
+  because a pipelined request is already buffered or because the request
+  proposed an Upgrade or CONNECT switch. A client never receives it, and it
+  is no longer returned after a protocol switch. Empty lines after a request
+  are not a pipelined request, so a server polls `NEED_DATA` there.
+- **Breaking:** a completed exchange starts the next cycle by itself. When
+  the second of the two messages ends and `keep_alive` is true, both states
+  are `State.IDLE` again when that call returns: the `end_of_message()` that
+  ends the local message, or the `next_event()` that returns the peer's
+  `EndOfMessage`. A pipelined request is still delivered only after the
+  response before it has ended, and a response sent before the request body
+  was read still waits for that body.
+- **Breaking:** a client that receives bytes other than empty lines while no
+  response is due, after a complete response or before any request, raises
+  `RemoteProtocolError` from `next_event()`, and `keep_alive` is false as soon
+  as the bytes are received (RFC 9112 Sections 6.3 and 9.2). Before, such
+  bytes after a response reported `PAUSED` and kept `keep_alive` true until
+  `start_next_cycle()` failed.
+- **Breaking:** HTTP input ends once `next_event()` has returned
+  `ConnectionClosed` or `ProtocolSwitched`, or raised `RemoteProtocolError`.
+  Later `next_event()` and `receive_data()` calls raise `LocalProtocolError`
+  and leave the connection unchanged. Before, `ConnectionClosed` was returned
+  again by every poll, a poll after an error raised `RemoteProtocolError`
+  again, and `receive_data()` kept buffering after a switch or an error.
+- **Breaking:** Rust: `Connection::next_event` returns
+  `Result<NextEvent, ProtocolError>` instead of
+  `Result<NextEvent, RemoteProtocolError>`. `ProtocolError` also offers
+  `suggested_status_code()`.
+- **Breaking:** a response head without a reason of its own carries the
+  phrase registered for its status, such as `HTTP/1.1 200 OK` and
+  `HTTP/1.1 100 Continue`, and an unregistered status keeps an empty reason.
+  Python's `reason=None`, the default of `send_response()`,
+  `send_informational_response()` and the `Response` and
+  `InformationalResponse` constructors, selects that phrase, and an explicit
+  `reason=b""` sends none. Rust's `Response::new` fills `reason` the same way.
+  Before, an empty reason was sent.
+- **Breaking:** Python: `Role`, `State`, `ReceiveStatus` and the new
+  `ErrorKind` are `enum.Enum` classes, so they can be iterated, looked up by
+  name and pickled. Members are still compared with `is`, and their `name`
+  is unchanged. `Connection()` raises `TypeError` for a `role` that is not a
+  `Role` member.
+- **Breaking:** a request or response with more fields than
+  `max_header_count` fails with the message `HTTP head exceeds
+  max_header_count` (`HTTP trailers exceed max_header_count` for trailers)
+  instead of `invalid request head: too many headers`.
+- A client whose server has failed is in `State.MUST_CLOSE` whether or not it
+  had a request outstanding, instead of staying in `State.IDLE`.
+- `local_state` and `peer_state` are documented as diagnostic views. Events,
+  the two waits and `keep_alive` are enough to drive a connection.
 - Python: docstrings now live in the type stubs, so editors such as Pyright
   and Pylance show them on hover and completion. `help()` on the compiled
   classes and methods shows their signatures only.
+- A client accepts a received response status from 600 through 999 and
+  processes it as a server error (RFC 9110 Section 15), as curl, hyper, Go,
+  llhttp and nginx do, instead of raising `RemoteProtocolError`. Sending still
+  requires 100 through 599; Rust's `send_response` rejects a received status
+  above 599.
+- A client that receives a rejection of its CONNECT request follows that
+  response's framing and `Connection` field, and can reuse the connection.
+  RFC 9931 Section 8 requires only the server to close, so a server's
+  rejection of CONNECT still carries `Connection: close`.
+- A client discards empty lines (CRLF) received after a complete response or
+  before its next request, instead of refusing to reuse the connection
+  (RFC 9112 Section 9.2).
+- A lenient client also accepts spaces and tabs at the end of a chunk-size
+  line in a response, such as `5 \r\n`, as curl, hyper and Go do. RFC 9112
+  Section 7.1 allows whitespace in that line only around a chunk extension's
+  `;` and `=`, which was already accepted. Requests stay strict.
+- A server discards bytes that follow a request ending the connection, such
+  as one with `Connection: close` or an HTTP/1.0 request without keep-alive,
+  instead of reporting `PAUSED` and buffering them without limit
+  (RFC 9112 Section 9.6).
+- Rust: `Content-Length` values and chunk sizes are parsed as `u64`, so 32-bit
+  targets accept lengths of 4 GiB and above.
+- The receive buffer releases its memory once a read larger than 1 MiB (or
+  than `max_head_bytes`, if that is larger) has been consumed, and reuses one
+  allocation across smaller reads.
+- `send_request()` raises `LocalProtocolError` once EOF has been received,
+  before `next_event()` reports `ConnectionClosed`, instead of sending a
+  request no response can answer. A request sent while another is in flight
+  is refused for the connection state, whatever bytes are buffered.
+
+### Removed
+
+- **Breaking:** `Connection.start_next_cycle()` (Rust:
+  `Connection::start_next_cycle`). The connection starts the next cycle
+  itself.
+- **Breaking:** the `Connection.trailing_data` property (Rust:
+  `Connection::trailing_data`). `ProtocolSwitched.trailing_data` hands over
+  the bytes of the next protocol; `buffered_nbytes` still reports how many
+  received bytes are buffered.
+
+### Fixed
+
+- A server response sent after the client's EOF now carries
+  `Connection: close`, and `keep_alive` is false as soon as the EOF leaves no
+  further request to read. This holds whatever the request's framing, also
+  when the response is sent before the request's `EndOfMessage` is polled.
+  Before, the response promised persistence while the connection could only
+  close.
+- A client that sent `Expect: 100-continue` with `Upgrade`, then sent its
+  content without waiting, accepts a `101` response that no `100 Continue`
+  preceded.
+- Python: `Headers(iterable)` no longer sizes its allocation from the
+  iterable's `__len__`. An object claiming a huge length aborted the
+  interpreter or raised `PanicException`; it now raises the usual `TypeError`
+  or `ValueError`, or builds normally.
+
+### Documentation
+
+- The guides and examples recommend passing `recv()` bytes to
+  `receive_data()`: `bytes` stays copy-free, while a `bytearray` or
+  `memoryview` from a reused buffer is copied once.
+- The first-client example reads more data on `NEED_DATA` instead of looping
+  forever on an incomplete response, and the asyncio server example rejects a
+  `content_length` above its limit before it sends `100 Continue`, so a valid
+  `Content-Length: 5, 5` no longer drops its connection.
 
 ## [0.4.0] - 2026-11-23
 

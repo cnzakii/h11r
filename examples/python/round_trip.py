@@ -23,7 +23,7 @@ def next_event(connection: h11r.Connection, transport: socket.socket) -> object:
         # several HTTP events, so reading again here could block unnecessarily.
         event = connection.next_event()
 
-        if event is h11r.ReceiveStatus.NEED_DATA:
+        if event is h11r.NEED_DATA:
             # recv() returning b"" means EOF. Passing that empty value to h11r
             # lets the connection produce ConnectionClosed or report a
             # truncated message instead of silently losing the close event.
@@ -43,25 +43,22 @@ def receive_request(
     body = bytearray()
 
     while True:
-        event = next_event(connection, transport)
-
-        if isinstance(event, h11r.Request):
-            request = event
-            print(f"server received {event.method.decode()} {event.target.decode()}")
-        elif isinstance(event, h11r.Data):
-            # A body may arrive as any number of Data events. Applications must
-            # not assume one network read maps to one Data event.
-            body.extend(event.data)
-        elif isinstance(event, h11r.EndOfMessage):
-            if request is None:
-                raise RuntimeError("request ended before its Request event")
-            return request, bytes(body)
-        elif isinstance(event, h11r.ConnectionClosed):
-            raise ConnectionError("client closed before finishing the request")
-        elif event is h11r.ReceiveStatus.PAUSED:
-            raise RuntimeError("connection paused before the request completed")
-        else:
-            raise RuntimeError(f"unexpected request event: {event!r}")
+        match next_event(connection, transport):
+            case h11r.Request() as head:
+                request = head
+                print(f"server received {head.method.decode()} {head.target.decode()}")
+            case h11r.Data(data):
+                # A body may arrive as any number of Data events. Applications
+                # must not assume one network read maps to one Data event.
+                body.extend(data)
+            case h11r.EndOfMessage():
+                if request is None:
+                    raise RuntimeError("request ended before its Request event")
+                return request, bytes(body)
+            case h11r.ConnectionClosed():
+                raise ConnectionError("client closed before finishing the request")
+            case other:
+                raise RuntimeError(f"unexpected request event: {other!r}")
     # --8<-- [end:receive_request]
 
 
@@ -73,27 +70,24 @@ def receive_response(
     body = bytearray()
 
     while True:
-        event = next_event(connection, transport)
-
-        if isinstance(event, h11r.InformationalResponse):
-            # 1xx responses can precede the final response. This demo does not
-            # need to act on them, but a real client should not mistake one for
-            # the final response.
-            print(f"client received informational response {event.status_code}")
-        elif isinstance(event, h11r.Response):
-            response = event
-        elif isinstance(event, h11r.Data):
-            body.extend(event.data)
-        elif isinstance(event, h11r.EndOfMessage):
-            if response is None:
-                raise RuntimeError("response ended before its Response event")
-            return response, bytes(body)
-        elif isinstance(event, h11r.ConnectionClosed):
-            raise ConnectionError("server closed before finishing the response")
-        elif event is h11r.ReceiveStatus.PAUSED:
-            raise RuntimeError("connection paused before the response completed")
-        else:
-            raise RuntimeError(f"unexpected response event: {event!r}")
+        match next_event(connection, transport):
+            case h11r.InformationalResponse(status_code):
+                # 1xx responses can precede the final response. This demo does
+                # not need to act on them, but a real client should not mistake
+                # one for the final response.
+                print(f"client received informational response {status_code}")
+            case h11r.Response() as head:
+                response = head
+            case h11r.Data(data):
+                body.extend(data)
+            case h11r.EndOfMessage():
+                if response is None:
+                    raise RuntimeError("response ended before its Response event")
+                return response, bytes(body)
+            case h11r.ConnectionClosed():
+                raise ConnectionError("server closed before finishing the response")
+            case other:
+                raise RuntimeError(f"unexpected response event: {other!r}")
 
 
 def main() -> None:
@@ -131,7 +125,6 @@ def main() -> None:
             server.send_response(
                 200,
                 [("Content-Length", str(len(request_body)))],
-                reason="OK",
             )
         )
         server_socket.sendall(server.send_data(request_body))
@@ -144,10 +137,11 @@ def main() -> None:
         # --8<-- [end:client]
 
         # --8<-- [start:reuse]
-        # Keep-alive reuse is explicit. Both the outgoing and incoming message
-        # must be complete before either endpoint starts its next cycle.
-        client.start_next_cycle()
-        server.start_next_cycle()
+        # Both messages are complete on each side, so each connection has
+        # already started its next cycle. keep_alive is the one thing to check
+        # before sending another request on the same transport.
+        if not (client.keep_alive and server.keep_alive):
+            raise RuntimeError("the exchange asked to close the connection")
         print("connection is ready for another request")
         # --8<-- [end:reuse]
     finally:

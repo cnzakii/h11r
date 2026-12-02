@@ -1,6 +1,6 @@
 ---
 title: 直通写入
-description: 发送文件区段之类的主体对象而不经 h11r 复制，并把数据接收到一个复用的缓冲区里。
+description: 发送文件区段之类的主体对象而不经 h11r 复制，并在接收数据时避免多余的复制。
 ---
 
 # 直通写入
@@ -49,13 +49,15 @@ upload exchange is complete and the connection is reusable
 
 依次写出前缀、恰好 `nbytes` 个字节的主体，然后是后缀。这里主体通过 [`socket.sendfile()`](https://docs.python.org/3/library/socket.html#socket.socket.sendfile) 发出，它在平台支持时使用 `os.sendfile()`。h11r 已经把主体计为已发送，所以如果某次部分写入无法续写，就要丢弃这个连接。
 
-## 接收到复用的缓冲区 {#receive-into-a-reused-buffer}
+## 接收时避免多余的复制 {#receive-without-an-extra-copy}
 
 ```python
---8<-- "examples/python/zero_copy_body.py:recv_into"
+--8<-- "examples/python/zero_copy_body.py:recv"
 ```
 
-`socket.recv()` 每次读取都会分配一个新的 `bytes` 对象。`socket.recv_into()` 则填充一个只分配一次的缓冲区，`receive_data()` 接受已填充部分的 `memoryview`。读到零字节时得到一个空切片，它和 `b""` 一样表示文件结束（EOF）。
+把 `socket.recv()` 返回的 `bytes` 直接交给 `receive_data()`。完全落在消息主体之内的字节不会被复制：`Data` 事件的 `data` 就是同一个对象。读到零字节时得到空的 `bytes`，表示文件结束（EOF）。
+
+`receive_data()` 会把 `bytearray` 或 `memoryview`（例如 `socket.recv_into()` 填充的那种）先复制一次为 `bytes` 再读取，因为其他线程可能修改这类缓冲区。所以复用缓冲区在 h11r 这一边省不下复制；请优先使用 `recv()`。
 
 ## 下一步 {#next-steps}
 

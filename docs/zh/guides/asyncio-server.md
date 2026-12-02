@@ -55,7 +55,7 @@ curl -I http://127.0.0.1:8080/
 
 发送 `Expect: 100-continue` 的客户端会先等待一个中间响应，再发送主体（[RFC 9110 第 10.1.1 节](https://www.rfc-editor.org/rfc/rfc9110#section-10.1.1)）。`client_is_waiting_for_100_continue` 告诉你何时该发送 `100 Continue`。
 
-主体大小限制属于应用，而不属于 h11r：服务器累计每个 `Data` 事件的字节数，一旦超过 `MAX_REQUEST_BODY` 就停止。在任何 `Request` 之前出现的 `ConnectionClosed`，说明客户端关闭了一条空闲连接，循环随之正常结束。
+主体大小限制属于应用，而不属于 h11r。`content_length`（即 `Content-Length` 声明的长度）超过 `MAX_REQUEST_BODY` 的请求，会在服务器发送 `100 Continue` 之前就被拒绝，客户端不会去发送一个注定被拒的主体。从 `content_length` 读取长度，而不是自己解析这个字段，也能正确处理 `Content-Length: 5, 5` 这样合法的列表。分块主体的 `content_length` 为 `None`，服务器就累计每个 `Data` 事件的字节数，一旦超过限制就停止。在任何 `Request` 之前出现的 `ConnectionClosed`，说明客户端关闭了一条空闲连接，循环随之正常结束。
 
 ## 应对错误和超时 {#answer-errors-and-timeouts}
 
@@ -77,7 +77,7 @@ curl -I http://127.0.0.1:8080/
 --8<-- "examples/python/asyncio_server.py:reuse"
 ```
 
-每次交换之后，`keep_alive` 表示这条连接上能否继续 HTTP。为假时关闭传输层；否则调用 `start_next_cycle()`，让下一个请求可见，包括与上一个请求在同一次读取中到达的请求。[复用连接](connection-reuse.md)对这两种情况都有说明。
+每次交换之后，`keep_alive` 表示这条连接上能否继续 HTTP。为假时关闭传输层；否则继续循环，读取下一个请求，包括与上一个请求在同一次读取中到达的请求。响应结束时，连接就已经开始了下一个周期。[复用连接](connection-reuse.md)对这两种情况都有说明。
 
 ## 推送式传输 {#push-style-transports}
 
@@ -86,6 +86,7 @@ curl -I http://127.0.0.1:8080/
 - 超过高水位时，暂停读取（`transport.pause_reading()`）。
 - `next_event()` 把它降到低水位以下后，恢复读取。
 - 遇到 `NEED_DATA` 时，即使仍高于水位也要恢复读取：尚未完整的消息头、分块长度行或尾部字段节（trailer section）无法被消费。用 `max_head_bytes` 限制它们能增长到多大。
+- 遇到 `NEED_RESPONSE` 时保持暂停：响应发完之前，再多的字节也没有用。
 
 主体字节随 `Data` 事件被取走而离开缓冲区，所以适配器不需要自己记账。
 
@@ -96,14 +97,15 @@ curl -I http://127.0.0.1:8080/
 - 每条传输连接创建一个 `Connection`；
 - 在再次读取之前取完已缓冲的事件；
 - 在文件结束时把 `b""` 传给 `receive_data()`；
-- 处理其角色可能遇到的每一种事件和接收状态；
+- 处理其角色可能遇到的每一种事件和等待；
 - 按顺序写出每一次发送的结果；
 - 自行施加主体大小、超时和并发限制；
-- 交换之后若 `keep_alive` 为假就关闭传输层，否则调用 `start_next_cycle()`；
-- 协议切换之后把 `trailing_data` 交给下一个协议；
+- 交换之后若 `keep_alive` 为假就关闭传输层；
+- 遇到 `ConnectionClosed`、`ProtocolSwitched` 或 `RemoteProtocolError` 之后不再轮询；
+- 协议切换之后把 `ProtocolSwitched.trailing_data` 交给下一个协议；
 - 把 `RemoteProtocolError` 与 `LocalProtocolError` 分开捕获。
 
 ## 下一步 {#next-steps}
 
-- [处理事件](events.md)列出所有事件和接收状态。
+- [处理事件](events.md)列出所有事件和等待。
 - [复用连接](connection-reuse.md)介绍长连接和流水线。

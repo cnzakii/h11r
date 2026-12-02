@@ -5,11 +5,16 @@ on:
   # finds out; release pull requests change the version, so they build too.
   pull_request:
     paths:
+      - ".github/scripts/release_notes.py"
       - ".github/workflows/release.yml"
       - "Cargo.lock"
       - "Cargo.toml"
+      - "Makefile"
+      - "crates/h11r/Cargo.toml"
       - "crates/h11r-python/Cargo.toml"
       - "crates/h11r-python/pyproject.toml"
+      - "pyproject.toml"
+      - "uv.lock"
   push:
     tags: ["v*"]
 

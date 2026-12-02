@@ -234,8 +234,6 @@ class Pair:
             self.send(self.to_client, self.server, workload.download, request=False)
         else:
             self.finished += 1
-        if not workload.close:
-            (self.server if at_server else self.client).start_next_cycle()
 
     def send(self, out: list[bytes], connection, body, *, request: bool) -> None:
         raise NotImplementedError
@@ -268,7 +266,7 @@ class H11rPair(Pair):
         received = self.received
         while True:
             event = connection.next_event()
-            if isinstance(event, h11r.ReceiveStatus):
+            if event is h11r.NEED_DATA or event is h11r.NEED_RESPONSE:
                 return
             if isinstance(event, h11r.Data):
                 received[1 if at_server else 3] += len(event.data)
@@ -283,6 +281,12 @@ class H11Pair(Pair):
         self.client = h11.Connection(h11.CLIENT)
         self.server = h11.Connection(h11.SERVER)
         super().__init__(workload)
+
+    def ended(self, at_server: bool) -> None:
+        super().ended(at_server)
+        # h11 needs this call to start each cycle; h11r starts it by itself.
+        if not self.workload.close:
+            (self.server if at_server else self.client).start_next_cycle()
 
     def send(self, out, connection, body, *, request: bool) -> None:
         workload = self.workload

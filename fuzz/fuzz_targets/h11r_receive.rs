@@ -28,10 +28,7 @@ fuzz_target!(|input: &[u8]| {
 
     for chunk in wire.chunks(chunk_size) {
         connection.receive_data(chunk).unwrap();
-        if matches!(
-            poll(&mut connection, &mut events, &mut body, budget),
-            Terminal::Error { .. }
-        ) {
+        if poll(&mut connection, &mut events, &mut body, budget) != Terminal::Complete {
             return;
         }
     }

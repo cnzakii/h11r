@@ -1,23 +1,10 @@
-//! Field syntax and the semantics of framing and connection fields.
+//! The semantics of framing and connection fields, and their validation.
 
 use super::*;
-use crate::method::is_token_byte;
-use crate::{Headers, LocalProtocolError, RemoteProtocolError, Version};
+use crate::{ErrorKind, Headers, LocalProtocolError, RemoteProtocolError, Version};
 
 pub(crate) fn has_field(headers: &Headers, name: &[u8]) -> bool {
     headers.get_all(name).next().is_some()
-}
-
-/// Whether `headers` carry `Transfer-Encoding` or `Content-Length`.
-pub(crate) fn has_framing_fields(headers: &Headers) -> bool {
-    has_field(headers, b"transfer-encoding") || has_field(headers, b"content-length")
-}
-
-pub(crate) fn has_token(headers: &Headers, name: &[u8], token: &[u8]) -> bool {
-    headers
-        .get_all(name)
-        .flat_map(|value| elements(value, false))
-        .any(|value| value.eq_ignore_ascii_case(token))
 }
 
 pub(crate) fn upgrade_protocols(headers: &Headers) -> Option<Vec<Vec<u8>>> {
@@ -73,7 +60,7 @@ pub(crate) struct Fields {
     valid_host: bool,
     pub(crate) host_at: usize,
     codings: Option<Codings>,
-    length: Option<Result<usize, &'static str>>,
+    length: Option<Result<u64, &'static str>>,
     lengths: usize,
     pub(crate) close: bool,
     keep_alive: bool,
@@ -193,6 +180,12 @@ impl Fields {
         self.codings.is_some()
     }
 
+    /// RFC 9112 Section 6.3 item 3: Transfer-Encoding overrides
+    /// Content-Length, whatever its value. Returns whether one was dropped.
+    pub(crate) fn drop_overridden_length(&mut self) -> bool {
+        self.codings.is_some() && self.length.take().is_some()
+    }
+
     /// RFC 9112 Section 3.2: one valid Host, which HTTP/1.0 may omit.
     pub(crate) fn valid_host(&self, version: Version) -> bool {
         match self.hosts {
@@ -222,17 +215,19 @@ impl Fields {
     ) -> Result<Framing, RemoteProtocolError> {
         match (&self.codings, self.length) {
             (Some(_), Some(_)) => Err(remote(
+                ErrorKind::Framing,
                 "Transfer-Encoding and Content-Length cannot be combined",
                 Some(400),
             )),
             (Some(_), None) if version == Version::Http10 => Err(remote(
+                ErrorKind::Framing,
                 "Transfer-Encoding is not valid HTTP/1.0 framing",
                 Some(400),
             )),
             (Some(codings), None) => codings.framing(response),
             (None, Some(length)) => length
                 .map(Framing::Fixed)
-                .map_err(|message| remote(message, Some(400))),
+                .map_err(|message| remote(ErrorKind::Framing, message, Some(400))),
             (None, None) if response => Ok(Framing::CloseDelimited),
             (None, None) => Ok(Framing::Fixed(0)),
         }
@@ -302,44 +297,31 @@ impl Codings {
     /// 400. Section 6.1: an unsupported request coding is a 501.
     fn framing(&self, response: bool) -> Result<Framing, RemoteProtocolError> {
         if self.malformed || !self.any {
-            return Err(remote("invalid Transfer-Encoding field", Some(400)));
+            return Err(remote(
+                ErrorKind::Framing,
+                "invalid Transfer-Encoding field",
+                Some(400),
+            ));
         }
         if response && !self.last_chunked {
             return Ok(Framing::CloseDelimited);
         }
         if !self.last_chunked || self.chunked_before_last {
             return Err(remote(
+                ErrorKind::Framing,
                 "chunked must be the final transfer coding",
                 Some(400),
             ));
         }
         if self.other_before_last && !response {
             return Err(remote(
+                ErrorKind::Unsupported,
                 "only Transfer-Encoding: chunked is supported",
                 Some(501),
             ));
         }
         Ok(Framing::Chunked)
     }
-}
-
-/// Comma-separated list elements without surrounding whitespace. When the
-/// field's grammar has quoted strings (`quoting`), a comma in one does not
-/// separate elements; elsewhere a quote is an ordinary byte.
-fn elements(value: &[u8], quoting: bool) -> impl Iterator<Item = &[u8]> {
-    let (mut quoted, mut escaped) = (false, false);
-    value
-        .split(move |byte| {
-            match *byte {
-                _ if escaped => escaped = false,
-                b'\\' if quoted => escaped = true,
-                b'"' if quoting => quoted = !quoted,
-                b',' => return !quoted,
-                _ => {}
-            }
-            false
-        })
-        .map(trim_ows)
 }
 
 fn is_registered_coding(name: &[u8]) -> bool {
@@ -353,47 +335,6 @@ fn is_registered_coding(name: &[u8]) -> bool {
     ]
     .iter()
     .any(|coding| name.eq_ignore_ascii_case(coding))
-}
-
-/// The token that starts `element`, before any parameters.
-fn token_name(element: &[u8]) -> &[u8] {
-    &element[..token_end(element, 0)]
-}
-
-fn token_end(value: &[u8], start: usize) -> usize {
-    value[start.min(value.len())..]
-        .iter()
-        .position(|byte| !is_token_byte(*byte))
-        .map_or(value.len(), |end| start + end)
-}
-
-pub(crate) fn parse_quoted_string(value: &[u8], mut at: usize) -> Option<usize> {
-    at += 1;
-    while let Some(&byte) = value.get(at) {
-        match byte {
-            b'"' => return Some(at + 1),
-            b'\\' => {
-                at += 1;
-                if !value.get(at).is_some_and(|byte| is_line_value_byte(*byte)) {
-                    return None;
-                }
-            }
-            b'\t' | b' ' | b'!' | b'#'..=b'[' | b']'..=b'~' | 0x80..=0xff => {}
-            _ => return None,
-        }
-        at += 1;
-    }
-    None
-}
-
-pub(crate) fn skip_ows(value: &[u8], mut at: usize) -> usize {
-    while value
-        .get(at)
-        .is_some_and(|byte| matches!(byte, b' ' | b'\t'))
-    {
-        at += 1;
-    }
-    at
 }
 
 pub(crate) fn validate_headers(headers: &Headers) -> Result<(), LocalProtocolError> {
@@ -410,28 +351,6 @@ pub(crate) fn validate_reason(reason: &[u8]) -> Result<(), LocalProtocolError> {
     } else {
         Err(local("invalid HTTP reason phrase"))
     }
-}
-
-pub(crate) fn valid_name(name: &[u8]) -> bool {
-    !name.is_empty() && name.iter().copied().all(is_token_byte)
-}
-
-pub(crate) fn valid_value(value: &[u8]) -> bool {
-    value.is_empty()
-        || (value.first().is_some_and(|byte| is_field_vchar(*byte))
-            && value.last().is_some_and(|byte| is_field_vchar(*byte))
-            // A non-short-circuiting fold lets the compiler vectorize the scan.
-            && value
-                .iter()
-                .fold(true, |valid, byte| valid & is_line_value_byte(*byte)))
-}
-
-pub(crate) fn is_line_value_byte(byte: u8) -> bool {
-    matches!(byte, b'\t' | b' '..=b'~' | 0x80..=0xff)
-}
-
-fn is_field_vchar(byte: u8) -> bool {
-    matches!(byte, b'!'..=b'~' | 0x80..=0xff)
 }
 
 pub(crate) fn validate_trailers(trailers: &Headers) -> Result<(), LocalProtocolError> {
@@ -453,20 +372,4 @@ pub(crate) fn validate_trailers(trailers: &Headers) -> Result<(), LocalProtocolE
         return Err(local("field is not permitted in an HTTP trailer"));
     }
     Ok(())
-}
-
-pub(crate) fn trim_ows(mut value: &[u8]) -> &[u8] {
-    while value
-        .first()
-        .is_some_and(|byte| matches!(byte, b' ' | b'\t'))
-    {
-        value = &value[1..];
-    }
-    while value
-        .last()
-        .is_some_and(|byte| matches!(byte, b' ' | b'\t'))
-    {
-        value = &value[..value.len() - 1];
-    }
-    value
 }

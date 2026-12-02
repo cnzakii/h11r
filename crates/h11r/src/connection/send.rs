@@ -1,15 +1,15 @@
 //! Serializing local events into bytes.
 
-use super::*;
+use super::{Connection, RequestKind, content_forbidden, request_event};
 use crate::state::StateEvent;
 use crate::wire::{
-    Fields, Framing, Reader, has_framing_fields, local, serialize_request, serialize_response,
-    set_connection_option, upgrade_protocols, validate_headers, validate_reason, validate_request,
-    validate_trailers, write_headers,
+    Fields, Framing, Reader, local, only_empty_lines, serialize_request, serialize_response,
+    set_connection_option, upgrade_protocols, valid_request_target, validate_headers,
+    validate_reason, validate_trailers, write_headers,
 };
 use crate::{
     DataParts, DataPrefix, Headers, InformationalResponse, LocalProtocolError, Request, Response,
-    Role, State, Version,
+    Role, State, StatusCode, Version,
 };
 
 impl Connection {
@@ -18,15 +18,24 @@ impl Connection {
     /// # Errors
     ///
     /// Returns [`LocalProtocolError`] for the wrong role or state, an invalid
-    /// request target or field, or inconsistent message framing.
+    /// request target or field, inconsistent message framing, received
+    /// bytes other than empty lines, which cannot answer this request, or a
+    /// recorded EOF, after which no response can arrive.
     pub fn send_request(&mut self, request: Request) -> Result<Vec<u8>, LocalProtocolError> {
         if self.role != Role::Client {
             return Err(local("only a client connection can send a request"));
         }
+        if self.local_state() != State::Idle {
+            return Err(local("event is invalid in the local state"));
+        }
         // RFC 9112 Section 9.2: bytes that arrived with no outstanding
-        // request are not a response, so they cannot answer this one.
-        if !self.input.as_slice().is_empty() {
-            return Err(local("the peer sent bytes before any request"));
+        // request are not a response, so they cannot answer this one. Empty
+        // lines are discarded once the request is accepted.
+        let empty_lines = self
+            .idle_empty_lines()
+            .ok_or_else(|| local("the peer sent bytes before any request"))?;
+        if self.eof {
+            return Err(local("the peer closed the connection"));
         }
         let fields = Fields::scan(&request.headers);
         validate_request(&request, &fields)?;
@@ -50,6 +59,7 @@ impl Connection {
             Vec::new()
         };
         self.advance_local(request_event(&request.method, &upgrades))?;
+        self.input.consume(empty_lines);
         self.record_request(
             &request.method,
             request.http_version,
@@ -86,12 +96,18 @@ impl Connection {
         }
         validate_headers(&response.headers)?;
         validate_reason(&response.reason)?;
-        Fields::scan(&response.headers).check_send()?;
-        if has_framing_fields(&response.headers) {
+        let fields = Fields::scan(&response.headers);
+        fields.check_send()?;
+        if fields.has_framing() {
             return Err(local("informational responses cannot carry framing fields"));
         }
         let event = self
-            .informational_event(response.status, response.http_version, &response.headers)
+            .informational_event(
+                response.status,
+                response.http_version,
+                &fields,
+                &response.headers,
+            )
             .ok_or_else(|| local("invalid 101 Upgrade response"))?;
         self.advance_local(event)?;
         self.record_informational(response.status);
@@ -108,34 +124,92 @@ impl Connection {
     /// # Errors
     ///
     /// Returns [`LocalProtocolError`] for the wrong role or state, an invalid
-    /// response, or framing forbidden by the request method or status.
+    /// response, a received status above `599`, or framing forbidden by the
+    /// request method or status.
     pub fn send_response(&mut self, response: Response) -> Result<Vec<u8>, LocalProtocolError> {
         let Response {
             status,
             reason,
             mut headers,
             http_version: version,
+            ..
         } = response;
+        let fields = self.check_response(status, &reason, &headers)?;
+        let http11 = self.peer_version == Some(Version::Http11) && version == Version::Http11;
+        let framing = self.response_framing(status, version, http11, &fields, &mut headers)?;
+
+        self.advance_local(self.final_response_event(status))?;
+        // Recorded before the head is written, so its `Connection` option
+        // reflects every reason to close known now.
+        if self.response_requires_close(status, framing, &fields) {
+            self.state.disable_keep_alive();
+        }
+        self.record_response();
+        let connect = self.opens_tunnel(status);
+        if !connect {
+            if !self.keep_alive() {
+                set_connection_option(&mut headers, b"close");
+            } else if !http11 {
+                // RFC 9112 Section 9.3: an HTTP/1.0 recipient persists only
+                // when the response carries the legacy option.
+                set_connection_option(&mut headers, b"keep-alive");
+            }
+        }
+        // RFC 9110 Section 9.3.6: a tunnel replaces the message body.
+        self.cycle.writer = (!connect).then_some(framing);
+        self.cycle.no_content = match status.as_u16() {
+            _ if self.request_is(RequestKind::Head) => {
+                Some("a response to a HEAD request has no content")
+            }
+            204 | 304 => Some("a 204 or 304 response has no content"),
+            205 => Some("a 205 response has no content"),
+            _ => None,
+        };
+        Ok(serialize_response(version, status, &reason, &headers))
+    }
+
+    /// Validates a final response head and returns its scanned fields.
+    fn check_response(
+        &self,
+        status: StatusCode,
+        reason: &[u8],
+        headers: &Headers,
+    ) -> Result<Fields, LocalProtocolError> {
         if self.role != Role::Server || status.is_informational() {
             return Err(local(
                 "a final response requires a server role and non-1xx status",
             ));
         }
-        validate_headers(&headers)?;
-        validate_reason(&reason)?;
-        let fields = Fields::scan(&headers);
+        // RFC 9110 Section 15: codes above 599 are invalid on the wire.
+        if !status.sendable() {
+            return Err(local("a status above 599 cannot be sent"));
+        }
+        validate_headers(headers)?;
+        validate_reason(reason)?;
+        let fields = Fields::scan(headers);
         fields.check_send()?;
         // RFC 9110 Section 7.8: a 426 names the protocols to upgrade to.
         if status.as_u16() == 426
-            && upgrade_protocols(&headers).is_none_or(|protocols| protocols.is_empty())
+            && upgrade_protocols(headers).is_none_or(|protocols| protocols.is_empty())
         {
             return Err(local("a 426 response requires an Upgrade field"));
         }
-        let connect = self.opens_tunnel(status);
-        if (status.as_u16() == 204 || connect) && fields.has_framing() {
+        if (status.as_u16() == 204 || self.opens_tunnel(status)) && fields.has_framing() {
             return Err(local("this response status cannot carry framing fields"));
         }
-        let http11 = self.peer_version == Some(Version::Http11) && version == Version::Http11;
+        Ok(fields)
+    }
+
+    /// Chooses how the response content is framed, and edits `headers` to
+    /// announce it when the caller declared none.
+    fn response_framing(
+        &self,
+        status: StatusCode,
+        version: Version,
+        http11: bool,
+        fields: &Fields,
+        headers: &mut Headers,
+    ) -> Result<Framing, LocalProtocolError> {
         // Bodyless framing fields describe the response a GET would get, so
         // they need only be valid response framing; content this connection
         // sends must use a framing it can write.
@@ -153,20 +227,11 @@ impl Connection {
             headers.retain(|name, _| !name.eq_ignore_ascii_case(b"transfer-encoding"));
         }
         let declared = fields.has_framing() && !stripped;
-        let no_content = if self.request_is(RequestKind::Head) {
-            Some("a response to a HEAD request has no content")
-        } else {
-            match status.as_u16() {
-                204 | 304 => Some("a 204 or 304 response has no content"),
-                205 => Some("a 205 response has no content"),
-                _ => None,
-            }
-        };
-        let framing = if bodyless {
+        if bodyless {
             if declared {
                 declared_framing(version)?;
             }
-            Framing::Fixed(0)
+            Ok(Framing::Fixed(0))
         } else if status.as_u16() == 205 {
             // RFC 9110 Section 15.3.6: a 205 response has no content and
             // indicates that with a zero length or by closing.
@@ -175,53 +240,64 @@ impl Connection {
             } else if declared_framing(version)? != Framing::Fixed(0) {
                 return Err(local("a 205 response cannot carry content"));
             }
-            Framing::Fixed(0)
+            Ok(Framing::Fixed(0))
+        } else if !declared && http11 {
+            headers.push(b"Transfer-Encoding", b"chunked");
+            Ok(Framing::Chunked)
         } else if !declared {
-            if http11 {
-                headers.push(b"Transfer-Encoding", b"chunked");
-                Framing::Chunked
-            } else {
-                Framing::CloseDelimited
-            }
+            Ok(Framing::CloseDelimited)
         } else {
-            declared_framing(version)?
-        };
-        self.advance_local(self.final_response_event(status))?;
-        // Every reason to close is recorded in the state first, so the head
-        // states exactly whether the connection persists. RFC 9110 Section
-        // 10.1.1 leaves a response sent before the request content has been
-        // read to say whether the server will close or read on, so the caller
-        // decides. Unread content forces closure only when it can never
-        // arrive: the peer already closed, or the client is still awaiting
-        // 100 Continue and has sent none. RFC 9110 Section 15.5.9: a 408
-        // means the server stopped waiting and will close.
+            declared_framing(version)
+        }
+    }
+
+    /// Whether the response ends connection reuse.
+    ///
+    /// RFC 9110 Section 10.1.1 leaves a response sent before the request
+    /// content has been read to say whether the server will close or read on,
+    /// so the caller decides. Unread content forces closure only when it can
+    /// never arrive: the peer already closed, or the client is still awaiting
+    /// 100 Continue and has sent none. After the peer's EOF, a request whose
+    /// content is all buffered is the last one unless another follows it, so
+    /// the response closes whether it is sent before or after the request's
+    /// end is polled. RFC 9110 Section 15.5.9: a 408 means the server
+    /// stopped waiting and will close. RFC 9931 Section 8: a proxy server
+    /// rejecting CONNECT must close, since the client may have sent tunnel
+    /// bytes already; this engine cannot know that the client waits for a
+    /// 2xx, so a server always closes.
+    /// https://www.rfc-editor.org/rfc/rfc9931.html#section-8
+    fn response_requires_close(
+        &self,
+        status: StatusCode,
+        framing: Framing,
+        fields: &Fields,
+    ) -> bool {
         let received = self.held + self.input.as_slice().len();
         let unread = self.peer_state() == State::SendBody
             && match self.cycle.reader {
-                Reader::Fixed(remaining) => remaining > received,
+                Reader::Fixed(remaining) => remaining > received as u64,
                 _ => true,
             };
-        if framing == Framing::CloseDelimited
-            || (unread && (self.eof || (self.cycle.waiting_for_continue && received == 0)))
+        // After EOF, a request is the last one unless more than empty lines
+        // follow its content. A chunked request's end is unknown until it is
+        // read, so its content counts as unread.
+        let last_request = self.eof
+            && self.peer_state() == State::SendBody
+            && match self.cycle.reader {
+                Reader::Fixed(remaining) => {
+                    unread
+                        || only_empty_lines(
+                            &self.input.as_slice()[remaining as usize - self.held..],
+                        )
+                }
+                _ => true,
+            };
+        framing == Framing::CloseDelimited
+            || last_request
+            || (unread && self.cycle.waiting_for_continue && received == 0)
             || status.as_u16() == 408
+            || (self.request_is(RequestKind::Connect) && !self.opens_tunnel(status))
             || fields.close
-        {
-            self.state.disable_keep_alive();
-        }
-        self.record_response();
-        if !connect {
-            if !self.state.keep_alive() {
-                set_connection_option(&mut headers, b"close");
-            } else if !http11 {
-                // RFC 9112 Section 9.3: an HTTP/1.0 recipient persists only
-                // when the response carries the legacy option.
-                set_connection_option(&mut headers, b"keep-alive");
-            }
-        }
-        // RFC 9110 Section 9.3.6: a tunnel replaces the message body.
-        self.cycle.writer = (!connect).then_some(framing);
-        self.cycle.no_content = no_content;
-        Ok(serialize_response(version, status, &reason, &headers))
     }
 
     /// Serializes body bytes according to the selected message framing.
@@ -275,8 +351,8 @@ impl Connection {
             .writer
             .ok_or_else(|| local("no message body is being sent"))?
         {
-            Framing::Fixed(remaining) if length <= remaining => (
-                Framing::Fixed(remaining - length),
+            Framing::Fixed(remaining) if length as u64 <= remaining => (
+                Framing::Fixed(remaining - length as u64),
                 DataPrefix::default(),
                 b"",
             ),
@@ -294,10 +370,18 @@ impl Connection {
         self.advance_local(StateEvent::Data)?;
         self.cycle.writer = Some(next);
         self.cycle.waiting_for_continue = false;
+        // A server may omit 100 Continue once content has started to arrive,
+        // RFC 9110 Section 10.1.1, so a later 101 no longer needs one.
+        self.cycle.continue_before_upgrade = false;
         Ok((prefix, suffix))
     }
 
     /// Finishes the local message and serializes any required terminator.
+    ///
+    /// When this completes an exchange whose peer message is already
+    /// complete, and [`Connection::keep_alive`] holds, the next cycle has
+    /// started by the time this returns: both states are [`State::Idle`],
+    /// and a server's next poll reads a request that was pipelined.
     ///
     /// Core fields that require header-time processing are rejected in
     /// trailers. Callers remain responsible for ensuring that extension field
@@ -330,6 +414,24 @@ impl Connection {
         self.advance_local(StateEvent::EndOfMessage)?;
         self.cycle.writer = None;
         self.cycle.waiting_for_continue = false;
+        self.cycle.continue_before_upgrade = false;
+        self.finish_cycle();
         Ok(bytes)
     }
+}
+
+/// Validates a request head before it is sent.
+fn validate_request(request: &Request, fields: &Fields) -> Result<(), LocalProtocolError> {
+    if !valid_request_target(request.method.as_bytes(), &request.target) {
+        return Err(local("invalid request target for the request method"));
+    }
+    validate_headers(&request.headers)?;
+    fields.check_send()?;
+    // RFC 9110 Section 7.2: a user agent generates Host in every version.
+    if !fields.valid_host(Version::Http11) {
+        return Err(local(
+            "request has a missing, duplicate, or invalid Host field",
+        ));
+    }
+    Ok(())
 }

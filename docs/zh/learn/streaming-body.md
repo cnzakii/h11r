@@ -55,7 +55,7 @@ streamed 36 bytes without collecting the body
 --8<-- "examples/python/streaming_body.py:available_events"
 ```
 
-这个辅助函数不做任何 I/O。它返回已收到的字节所构成的完整事件，遇到 `NEED_DATA` 就停下，把下一次读取留给调用方。
+这个辅助函数不做任何 I/O。它返回已收到的字节所构成的完整事件，遇到 `NEED_DATA` 这样的等待就停下，把下一次读取留给调用方。
 
 ## 每到一段就处理一段 {#process-each-piece-as-it-arrives}
 
@@ -73,7 +73,7 @@ streamed 36 bytes without collecting the body
 --8<-- "examples/python/streaming_body.py:response"
 ```
 
-`204` 响应没有主体（[RFC 9110 第 15.3.5 节](https://www.rfc-editor.org/rfc/rfc9110#section-15.3.5)），所以服务器只发送消息头和结束。两条消息都完成后，两端都可以开始下一个周期。
+`204` 响应没有主体（[RFC 9110 第 15.3.5 节](https://www.rfc-editor.org/rfc/rfc9110#section-15.3.5)），所以服务器只发送消息头和结束。两条消息都完成后，两端都已经开始了下一个周期。
 
 ## 回顾 {#recap}
 
@@ -84,4 +84,4 @@ streamed 36 bytes without collecting the body
 ## 下一步 {#next-steps}
 
 - [用 asyncio 提供服务](../guides/asyncio-server.md)在 asyncio 流 API 上运行服务器。
-- [处理事件](../guides/events.md)列出所有事件和接收状态。
+- [处理事件](../guides/events.md)列出所有事件和等待。

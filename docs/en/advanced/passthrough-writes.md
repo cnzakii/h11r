@@ -1,6 +1,6 @@
 ---
 title: Passthrough writes
-description: Send a body object such as a file region without copying it through h11r, and receive into a reused buffer.
+description: Send a body object such as a file region without copying it through h11r, and receive bytes without an extra copy.
 ---
 
 # Passthrough writes
@@ -65,16 +65,21 @@ which uses `os.sendfile()` where the platform has it. h11r has already counted
 the body as sent, so if a partial write cannot be resumed, discard the
 connection.
 
-## Receive into a reused buffer
+## Receive without an extra copy
 
 ```python
---8<-- "examples/python/zero_copy_body.py:recv_into"
+--8<-- "examples/python/zero_copy_body.py:recv"
 ```
 
-`socket.recv()` allocates a new `bytes` object for every read.
-`socket.recv_into()` fills a buffer you allocate once, and `receive_data()`
-takes a `memoryview` of the filled part. A read of zero bytes gives an empty
-slice, which marks end of file just as `b""` does.
+Pass the `bytes` that `socket.recv()` returns straight to `receive_data()`.
+Bytes that lie wholly within a message body are not copied: the `Data` event's
+`data` is the same object. A read of zero bytes gives empty `bytes`, which
+marks end of file.
+
+`receive_data()` copies a `bytearray` or `memoryview`, such as the one
+`socket.recv_into()` fills, once into a `bytes` object before it reads it,
+because another thread may change such a buffer. A reused buffer therefore
+saves no copy at the h11r boundary; prefer `recv()`.
 
 ## Next steps
 
