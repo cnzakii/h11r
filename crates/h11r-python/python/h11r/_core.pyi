@@ -1,6 +1,8 @@
+import enum
 from collections.abc import Iterable, Iterator, Sequence
 from typing import (
     ClassVar,
+    Final,
     Protocol,
     SupportsIndex,
     TypeAlias,
@@ -20,8 +22,7 @@ _DataT = TypeVar("_DataT", bound=_Buffer | _ByteSized)
 _HeaderInput: TypeAlias = Headers | Iterable[tuple[_Buffer | str, _Buffer | str]]
 _T = TypeVar("_T")
 
-@final
-class Role:
+class Role(enum.Enum):
     """An HTTP actor role.
 
     Attributes:
@@ -29,21 +30,22 @@ class Role:
         SERVER (Role): The actor that receives requests and sends responses.
     """
 
-    CLIENT: ClassVar[Role]
-    SERVER: ClassVar[Role]
-    @property
-    def name(self) -> str:
-        """The member name, such as `"SERVER"`."""
+    CLIENT = 1
+    SERVER = 2
 
-@final
-class State:
+class State(enum.Enum):
     """An observable HTTP/1 actor lifecycle state.
 
+    The states are a diagnostic view, for logs, assertions and tests. Events,
+    the two waits and `Connection.keep_alive` are enough to drive a
+    connection.
+
     Attributes:
-        IDLE (State): No message has started.
+        IDLE (State): No message has started. Both actors return here as soon
+            as an exchange completes on a connection that persists.
         SEND_RESPONSE (State): The server can send informational or final responses.
         SEND_BODY (State): The actor can send or receive body data and message end.
-        DONE (State): The actor completed its message for the current cycle.
+        DONE (State): The actor completed its message while the other has not.
         MIGHT_SWITCH_PROTOCOL (State): The request ended while a switch decision is pending.
         SWITCHED_PROTOCOL (State): HTTP processing ended after a successful switch.
         MUST_CLOSE (State): The actor completed its message but reuse is forbidden.
@@ -51,34 +53,85 @@ class State:
         ERROR (State): A protocol error permanently poisoned the actor.
     """
 
-    IDLE: ClassVar[State]
-    SEND_RESPONSE: ClassVar[State]
-    SEND_BODY: ClassVar[State]
-    DONE: ClassVar[State]
-    MIGHT_SWITCH_PROTOCOL: ClassVar[State]
-    SWITCHED_PROTOCOL: ClassVar[State]
-    MUST_CLOSE: ClassVar[State]
-    CLOSED: ClassVar[State]
-    ERROR: ClassVar[State]
-    @property
-    def name(self) -> str:
-        """The member name, such as `"DONE"`."""
+    IDLE = 1
+    SEND_RESPONSE = 2
+    SEND_BODY = 3
+    DONE = 4
+    MIGHT_SWITCH_PROTOCOL = 5
+    SWITCHED_PROTOCOL = 6
+    MUST_CLOSE = 7
+    CLOSED = 8
+    ERROR = 9
 
-@final
-class ReceiveStatus:
-    """A non-event result returned by `Connection.next_event()`.
+class ReceiveStatus(enum.Enum):
+    """A wait returned by `Connection.next_event()`: there is no event yet,
+    and the member says why. A wait may be returned any number of times.
+
+    The members are also exported as `h11r.NEED_DATA` and
+    `h11r.NEED_RESPONSE`.
 
     Attributes:
-        NEED_DATA (ReceiveStatus): Supply more peer bytes before polling again.
-        PAUSED (ReceiveStatus): Complete the active cycle or hand off a switched protocol before
-            polling HTTP again.
+        NEED_DATA (ReceiveStatus): More peer bytes are needed. Read the
+            transport, pass the bytes to `Connection.receive_data()`, and
+            poll again.
+        NEED_RESPONSE (ReceiveStatus): The request is complete and the server
+            still owes its response. Finish sending it before polling again,
+            without reading the transport. Either a pipelined request is
+            already buffered, which is delivered once the response has ended,
+            or the request proposed an Upgrade or CONNECT switch, which the
+            response accepts or declines. A client never receives this.
     """
 
-    NEED_DATA: ClassVar[ReceiveStatus]
-    PAUSED: ClassVar[ReceiveStatus]
-    @property
-    def name(self) -> str:
-        """The member name, such as `"NEED_DATA"`."""
+    NEED_DATA = 1
+    NEED_RESPONSE = 2
+
+class ErrorKind(enum.Enum):
+    """The class of a `RemoteProtocolError`, for a caller that acts on the
+    failure rather than reports it.
+
+    A server's `suggested_status_code` follows the kind: 400 for most, 414
+    or 431 for an oversized head, and 501 for `UNSUPPORTED`. A client gets
+    none. More members may be added.
+
+    Attributes:
+        MALFORMED (ErrorKind): Invalid syntax: a start line, field, request
+            target or Host field that breaks the HTTP grammar.
+        FRAMING (ErrorKind): The message length cannot be determined safely:
+            invalid or conflicting `Content-Length` and `Transfer-Encoding`,
+            content on a request that cannot carry it, or invalid chunked
+            framing (RFC 9112 Sections 6 and 7).
+        UNSUPPORTED (ErrorKind): A request uses a transfer coding other than
+            chunked, which h11r does not decode (RFC 9112 Section 6.1).
+        TOO_LARGE (ErrorKind): A head, its field count, a trailer section, a
+            chunk-size line or the chunk extensions of one message exceed the
+            connection's `max_head_bytes` or `max_header_count`.
+        TRUNCATED (ErrorKind): The peer closed the connection in the middle
+            of a message, or after a `1xx` response without the final one.
+        NO_RESPONSE (ErrorKind): The peer closed the connection after the
+            client's request and before any byte of a response; empty lines,
+            which precede a message harmlessly, do not count. The request may
+            be retried on a new connection when it is idempotent (RFC 9110
+            Section 9.2.2), as on a pooled connection that the server closed
+            while idle.
+        UNEXPECTED (ErrorKind): A message the protocol state does not allow:
+            bytes that answer no request, a `101` response that selects no
+            offered protocol, or an event out of order.
+    """
+
+    MALFORMED = 1
+    FRAMING = 2
+    UNSUPPORTED = 3
+    TOO_LARGE = 4
+    TRUNCATED = 5
+    NO_RESPONSE = 6
+    UNEXPECTED = 7
+
+NEED_DATA: Final[ReceiveStatus]
+"""`ReceiveStatus.NEED_DATA`, the same object: more peer bytes are needed."""
+
+NEED_RESPONSE: Final[ReceiveStatus]
+"""`ReceiveStatus.NEED_RESPONSE`, the same object: the server still owes its
+response."""
 
 class ProtocolError(Exception):
     """Base HTTP/1 protocol error."""
@@ -90,9 +143,13 @@ class RemoteProtocolError(ProtocolError):
     """The peer sent invalid HTTP or exceeded an inbound limit.
 
     Attributes:
-        suggested_status_code (int | None): A suitable HTTP response status, when one is known.
+        kind (ErrorKind | None): The class of failure. It is `None` only on
+            an instance that the caller constructs.
+        suggested_status_code (int | None): A suitable HTTP response status
+            for a server to send, when one is known. A client gets `None`.
     """
 
+    kind: ErrorKind | None
     suggested_status_code: int | None
 
 @final
@@ -168,6 +225,12 @@ class Request:
             Section 3.2.
         headers (Headers): Ordered header fields.
         http_version (bytes): Peer HTTP version bytes.
+        content_length (int | None): The length in bytes of the body that
+            follows a received request, known before it is read: its
+            `Content-Length`, or 0 when it has neither `Content-Length` nor
+            `Transfer-Encoding` (RFC 9112 Section 6.3). `None` when the body
+            is chunked, and on a request constructed by the caller. Equality
+            does not compare it, since it follows from the other fields.
     """
 
     __match_args__: ClassVar[tuple[str, str, str]] = ("method", "target", "headers")
@@ -191,6 +254,9 @@ class Request:
     @property
     def http_version(self) -> bytes:
         """The peer HTTP version as bytes."""
+    @property
+    def content_length(self) -> int | None:
+        """The length of the body that follows, when known before it is read."""
 
 @final
 class InformationalResponse:
@@ -198,12 +264,16 @@ class InformationalResponse:
 
     Construct one as
     `InformationalResponse(status_code, headers=None, *, reason=None, http_version=None)`.
+    A `reason` of `None` selects the registered phrase of the status, as
+    `send_informational_response()` does.
 
     Attributes:
         status_code (int): Informational status code.
         reason (bytes): Reason-phrase bytes.
         headers (Headers): Ordered header fields.
         http_version (bytes): Peer HTTP version bytes.
+        content_length (int | None): 0 on a received response, which has no
+            body; `None` on one constructed by the caller.
     """
 
     __match_args__: ClassVar[tuple[str, str]] = ("status_code", "headers")
@@ -227,6 +297,9 @@ class InformationalResponse:
     @property
     def http_version(self) -> bytes:
         """The peer HTTP version as bytes."""
+    @property
+    def content_length(self) -> int | None:
+        """The length of the body that follows, when known before it is read."""
 
 @final
 class Response:
@@ -234,12 +307,24 @@ class Response:
 
     Construct one as
     `Response(status_code, headers=None, *, reason=None, http_version=None)`.
+    A `reason` of `None` selects the registered phrase of the status, as
+    `send_response()` does.
 
     Attributes:
-        status_code (int): Final status code.
+        status_code (int): Final status code. A received response may carry
+            600 through 999, which RFC 9110 Section 15 says to process as a
+            server error; a constructed or sent one is 200 through 599.
         reason (bytes): Reason-phrase bytes.
         headers (Headers): Ordered header fields.
         http_version (bytes): Peer HTTP version bytes.
+        content_length (int | None): The length in bytes of the body that
+            follows a received response, known before it is read: its
+            `Content-Length`, or 0 when it has no body, as for a 204 or 304
+            response, a response to HEAD and a 2xx response to CONNECT (RFC
+            9112 Section 6.3). `None` when the body is chunked or ends when
+            the connection closes, and on a response constructed by the
+            caller. Equality does not compare it, since it follows from the
+            other fields and the request.
     """
 
     __match_args__: ClassVar[tuple[str, str]] = ("status_code", "headers")
@@ -263,6 +348,9 @@ class Response:
     @property
     def http_version(self) -> bytes:
         """The peer HTTP version as bytes."""
+    @property
+    def content_length(self) -> int | None:
+        """The length of the body that follows, when known before it is read."""
 
 @final
 class Data:
@@ -311,11 +399,48 @@ class EndOfMessage:
 
 @final
 class ConnectionClosed:
-    """Clean transport EOF from the peer."""
+    """Clean transport EOF from the peer. HTTP input is over."""
     def __init__(self) -> None: ...
 
+@final
+class ProtocolSwitched:
+    """The point where HTTP ended and another protocol took the connection.
+
+    A client receives it after a `101` response, or after a `2xx` response to
+    CONNECT. A server receives it on the first poll after it sent one and the
+    request is complete. A CONNECT tunnel replaces the response content (RFC
+    9110 Section 9.3.6) and a `101` is not a final response, so no
+    `EndOfMessage` precedes it for the response.
+
+    HTTP input is over: the connection keeps none of these bytes and accepts
+    no more, and the caller owns the transport from here. Construct one as
+    `ProtocolSwitched(trailing_data, *, eof=False)`.
+
+    Attributes:
+        trailing_data (bytes): Bytes received after the HTTP boundary, which
+            belong to the next protocol.
+        eof (bool): Whether transport EOF was already received.
+    """
+
+    __match_args__: ClassVar[tuple[str, str]] = ("trailing_data", "eof")
+    def __new__(
+        cls, trailing_data: _Buffer, *, eof: bool = False
+    ) -> ProtocolSwitched: ...
+    @property
+    def trailing_data(self) -> bytes:
+        """The bytes that belong to the next protocol."""
+    @property
+    def eof(self) -> bool:
+        """Whether transport EOF was already received."""
+
 _Event: TypeAlias = (
-    Request | InformationalResponse | Response | Data | EndOfMessage | ConnectionClosed
+    Request
+    | InformationalResponse
+    | Response
+    | Data
+    | EndOfMessage
+    | ConnectionClosed
+    | ProtocolSwitched
 )
 
 @final
@@ -326,6 +451,17 @@ class Connection:
     `next_event()`, and write bytes returned by the send methods. Client and
     server state are tracked together regardless of the local role.
 
+    `next_event()` returns one of three things. An event happened once and
+    carries data; each is returned once. A wait, `NEED_DATA` or
+    `NEED_RESPONSE`, says why there is no event yet and may repeat. And HTTP
+    input ends: after `ConnectionClosed` or `ProtocolSwitched` has been
+    returned, or `next_event()` has raised `RemoteProtocolError`, both
+    `next_event()` and `receive_data()` raise `LocalProtocolError`.
+
+    A completed exchange needs no reset. When the second of the two messages
+    ends and `keep_alive` is true, the next cycle has already started: a
+    client may send its next request, and a server reads the next one.
+
     Construct a connection as:
 
     ```text
@@ -335,6 +471,7 @@ class Connection:
         max_head_bytes=65536,
         max_header_count=100,
         lenient=False,
+        transfer_encoding_overrides_content_length=False,
     )
     ```
 
@@ -345,28 +482,47 @@ class Connection:
     section's field count.
 
     Attributes:
-        local_state (State): The local protocol actor's lifecycle state.
-        peer_state (State): The peer protocol actor's lifecycle state.
+        local_state (State): The local protocol actor's lifecycle state, a
+            diagnostic view: events, the two waits and `keep_alive` drive a
+            connection. Both states are `State.IDLE` again as soon as an
+            exchange completes on a connection that persists.
+        peer_state (State): The peer protocol actor's lifecycle state, a
+            diagnostic view like `local_state`.
         peer_http_version (bytes | None): The most recently parsed peer HTTP
             version, if any.
         keep_alive (bool): Whether HTTP may continue on this connection after the
             current exchange. It becomes false once either actor requires
-            closure, closes, fails, or switches protocols.
+            closure, closes, fails, or switches protocols, once the peer's
+            EOF leaves no further message to read, and once a client receives
+            bytes that answer no request. It never becomes true again. A
+            final response carries `Connection: close` exactly when it is
+            false; close the transport after an exchange that ends with it
+            false.
         client_is_waiting_for_100_continue (bool): Whether the client is waiting
             for `100 Continue`.
-        trailing_data (tuple[bytes, bool]): Bytes retained beyond the HTTP
-            boundary and whether transport EOF was received.
         buffered_nbytes (int): How many received bytes are held but not yet
-            parsed.
+            returned in events.
 
     By default the connection is as strict as RFC 9110 and RFC 9112 allow.
     `lenient=True` changes only how a `Role.CLIENT` connection parses the
-    response heads it receives; a server connection behaves the same either
-    way, because requests are never parsed leniently. A lenient client accepts
-    what mainstream clients tolerate: invalid field lines are dropped, and
-    whitespace before a field's colon or between status-line elements is
-    accepted. A connection that drops a field line is not reused, since the
-    line may have framed the message.
+    responses it receives; a server connection behaves the same either way,
+    because requests are never parsed leniently. A lenient client accepts
+    what mainstream clients tolerate where it cannot change framing: invalid
+    field lines are dropped, whitespace before a field's colon or between
+    status-line elements is accepted, and so are spaces and tabs ending a
+    chunk-size line, such as `5 \r\n`. A connection that drops a field line
+    is not reused, since the line may have framed the message.
+
+    `transfer_encoding_overrides_content_length=True`, independent of
+    `lenient`, accepts a response with both `Transfer-Encoding` and
+    `Content-Length`, which RFC 9112 Section 6.3 says "ought to be handled as
+    an error" and which fails by default. `Transfer-Encoding` frames the
+    message and `Content-Length` is ignored, whatever its value, so
+    `content_length` is `None` for chunked content; the field stays in
+    `headers`. `keep_alive` becomes false: the message may be an attempt at
+    response splitting, so the connection is not reused. An HTTP/1.0 response
+    with `Transfer-Encoding` still fails, and a server connection behaves the
+    same either way, because requests with both fields are always rejected.
 
     Raises:
         ValueError: If any inbound limit is zero.
@@ -378,6 +534,7 @@ class Connection:
         max_head_bytes: int = 65536,
         max_header_count: int = 100,
         lenient: bool = False,
+        transfer_encoding_overrides_content_length: bool = False,
     ) -> Connection: ...
     def receive_data(self, data: _Buffer) -> None:
         """Append bytes received from the peer; empty bytes mark EOF.
@@ -386,25 +543,46 @@ class Connection:
         copied: it becomes the `data` of its own `Data` event. Other buffers
         are copied once into such a `bytes` object.
 
+        A server discards bytes that follow a request ending the connection,
+        such as one with `Connection: close` (RFC 9112 Section 9.6). A client
+        discards empty lines received while no response is due; any other
+        bytes received then make `keep_alive` false at once, and the next
+        `next_event()` raises `RemoteProtocolError` (RFC 9112 Section 9.2).
+
         Args:
             data (bytes | bytearray | memoryview): Bytes read from the transport.
 
         Raises:
             TypeError: If `data` does not implement the buffer protocol.
-            LocalProtocolError: If non-empty data follows EOF.
+            LocalProtocolError: If non-empty data follows EOF, or if HTTP
+                input is over: `next_event()` has returned `ConnectionClosed`
+                or `ProtocolSwitched`, or raised `RemoteProtocolError`. The
+                connection is unchanged after this error.
         """
     def next_event(self) -> _Event | ReceiveStatus:
-        """Return the next peer event or a receive status.
+        """Return the next peer event, or the reason there is none yet.
+
+        Each event is returned once. When the event is the `EndOfMessage`
+        that completes an exchange whose local message is already complete,
+        and `keep_alive` is true, the next cycle has started by the time this
+        returns.
 
         Returns:
-            event_or_status (Request | InformationalResponse | Response | Data | EndOfMessage | ConnectionClosed | ReceiveStatus):
-                A protocol event, `ReceiveStatus.NEED_DATA` when more transport
-                bytes are required, or `ReceiveStatus.PAUSED` at a cycle or
-                switch boundary.
+            event_or_wait (Request | InformationalResponse | Response | Data | EndOfMessage | ConnectionClosed | ProtocolSwitched | ReceiveStatus):
+                A protocol event, `NEED_DATA` when more transport bytes are
+                required, or `NEED_RESPONSE` when the server must finish its
+                response first.
 
         Raises:
             RemoteProtocolError: If peer bytes violate HTTP syntax, framing,
-                configured limits, or protocol state.
+                configured limits, or protocol state, including bytes other
+                than empty lines that reach a client with no response due,
+                or if the peer closed mid-message or before answering; its
+                `kind` says which. The connection has failed.
+            LocalProtocolError: If HTTP input is over: this method has
+                returned `ConnectionClosed` or `ProtocolSwitched`, or raised
+                `RemoteProtocolError`. The connection is unchanged after this
+                error.
         """
     def send_request(
         self,
@@ -435,7 +613,8 @@ class Connection:
             ValueError: If text is non-ASCII, the method is invalid, or the HTTP
                 version is unsupported.
             LocalProtocolError: If the head, body framing, or current state is
-                invalid. The connection is unchanged after this error.
+                invalid, or if EOF was received: a server that closed answers
+                no request. The connection is unchanged after this error.
         """
     def send_informational_response(
         self,
@@ -451,8 +630,10 @@ class Connection:
             status_code (int): A status in the range 100 through 199.
             headers (Iterable | None): Optional `(name, value)` pairs. Each item
                 accepts ASCII `str`, `bytes`, `bytearray`, or `memoryview`.
-            reason (str | bytes | bytearray | memoryview | None): Optional ASCII
-                reason phrase.
+            reason (str | bytes | bytearray | memoryview | None): The ASCII
+                reason phrase. `None` (default) sends the phrase registered
+                for the status, such as `Continue` for 100, or none for an
+                unregistered status; an explicit empty value sends none.
             http_version (str | bytes | bytearray | memoryview | None): `b"1.1"`
                 (default) or `b"1.0"`.
 
@@ -479,8 +660,10 @@ class Connection:
             status_code (int): A status in the range 200 through 599.
             headers (Iterable | None): Optional `(name, value)` pairs. Each item
                 accepts ASCII `str`, `bytes`, `bytearray`, or `memoryview`.
-            reason (str | bytes | bytearray | memoryview | None): Optional ASCII
-                reason phrase.
+            reason (str | bytes | bytearray | memoryview | None): The ASCII
+                reason phrase. `None` (default) sends the phrase registered
+                for the status, such as `OK` for 200, or none for an
+                unregistered status; an explicit empty value sends none.
             http_version (str | bytes | bytearray | memoryview | None): `b"1.1"`
                 (default) or `b"1.0"`.
 
@@ -537,6 +720,11 @@ class Connection:
     def end_of_message(self, trailers: _HeaderInput | None = None) -> bytes:
         """Finish the current message and return its terminating framing.
 
+        When this completes an exchange whose peer message is already
+        complete, and `keep_alive` is true, the next cycle has started by the
+        time this returns: a server's next `next_event()` reads a request
+        that was pipelined.
+
         Core fields that require header-time processing are rejected in
         trailers. Extension trailer fields remain the caller's responsibility.
 
@@ -554,13 +742,6 @@ class Connection:
             ValueError: If trailer text is non-ASCII.
             LocalProtocolError: If framing is incomplete or forbids trailers.
         """
-    def start_next_cycle(self) -> None:
-        """Reset a completed reusable exchange.
-
-        Raises:
-            LocalProtocolError: If either actor is incomplete, reuse is disabled,
-                or a protocol switch is pending.
-        """
     def close(self) -> None:
         """Mark the local protocol actor as closed.
 
@@ -569,10 +750,10 @@ class Connection:
         """
     @property
     def local_state(self) -> State:
-        """The local protocol actor's lifecycle state."""
+        """The local protocol actor's lifecycle state, a diagnostic view."""
     @property
     def peer_state(self) -> State:
-        """The peer protocol actor's lifecycle state."""
+        """The peer protocol actor's lifecycle state, a diagnostic view."""
     @property
     def peer_http_version(self) -> bytes | None:
         """The most recently parsed peer HTTP version, if any."""
@@ -583,21 +764,22 @@ class Connection:
     def client_is_waiting_for_100_continue(self) -> bool:
         """Whether the client is waiting for `100 Continue`."""
     @property
-    def trailing_data(self) -> tuple[bytes, bool]:
-        """Buffered bytes beyond HTTP plus whether EOF was received."""
-    @property
     def buffered_nbytes(self) -> int:
-        """How many received bytes are held but not yet parsed."""
+        """How many received bytes are held but not yet returned in events."""
 
 __all__ = [
+    "NEED_DATA",
+    "NEED_RESPONSE",
     "Connection",
     "ConnectionClosed",
     "Data",
     "EndOfMessage",
+    "ErrorKind",
     "Headers",
     "InformationalResponse",
     "LocalProtocolError",
     "ProtocolError",
+    "ProtocolSwitched",
     "ReceiveStatus",
     "RemoteProtocolError",
     "Request",

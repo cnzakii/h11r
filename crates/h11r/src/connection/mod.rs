@@ -5,12 +5,12 @@ mod send;
 
 use crate::state::{ConnectionState, StateEvent, SwitchKind, SwitchProposals};
 use crate::wire::{
-    Buffer, Fields, Framing, Reader, SectionProgress, has_token, local, protocol_matches, remote,
-    upgrade_protocols,
+    Buffer, Fields, Framing, Reader, SectionProgress, local, only_empty_lines, protocol_matches,
+    remote, upgrade_protocols,
 };
 use crate::{
-    Event, Headers, Limits, LocalProtocolError, Method, RemoteProtocolError, Role, State,
-    StatusCode, Version,
+    ErrorKind, Event, Headers, Limits, LocalProtocolError, Method, RemoteProtocolError, Role,
+    State, StatusCode, Version,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -30,11 +30,11 @@ impl RequestKind {
     }
 }
 
-/// Owned poll outcome. Body bytes are described by count and only borrowed
-/// from the input buffer in `next_event`, after error bookkeeping that needs
-/// the connection mutably.
+/// Owned poll outcome. Body and next-protocol bytes are described without
+/// borrowing and only borrowed from the input buffer in `next_event`, after
+/// error bookkeeping that needs the connection mutably.
 enum Polled {
-    /// Any event except `Event::Data`.
+    /// Any event except `Event::Data` and `Event::ProtocolSwitched`.
     Event(Event<'static>),
     /// The next `count` input bytes are decoded body data.
     Data {
@@ -42,8 +42,10 @@ enum Polled {
         chunk_start: bool,
         chunk_end: bool,
     },
+    /// Everything buffered belongs to the next protocol.
+    ProtocolSwitched,
     NeedData,
-    Paused,
+    NeedResponse,
 }
 
 /// One Sans-I/O HTTP/1 connection.
@@ -58,15 +60,18 @@ pub struct Connection {
     state: ConnectionState,
     limits: Limits,
     lenient: bool,
+    transfer_encoding_overrides_content_length: bool,
     input: Buffer,
     /// Body bytes the caller holds in place of `input`, which precede it.
     held: usize,
     eof: bool,
+    /// `Event::ProtocolSwitched` was delivered, which ends HTTP input.
+    switched: bool,
     peer_version: Option<Version>,
     cycle: Cycle,
 }
 
-/// State scoped to one request/response cycle, reset by `start_next_cycle`.
+/// State scoped to one request/response cycle, reset by `finish_cycle`.
 #[derive(Debug, Default)]
 struct Cycle {
     progress: SectionProgress,
@@ -77,6 +82,8 @@ struct Cycle {
     chunk_extension_bytes: usize,
     request_kind: Option<RequestKind>,
     upgrade_proposals: Vec<Vec<u8>>,
+    /// A `1xx` response was sent or received in this exchange.
+    informational_received: bool,
     waiting_for_continue: bool,
     continue_before_upgrade: bool,
 }
@@ -90,16 +97,18 @@ impl Connection {
             state: ConnectionState::new(),
             limits,
             lenient: false,
+            transfer_encoding_overrides_content_length: false,
             input: Buffer::default(),
             held: 0,
             eof: false,
+            switched: false,
             peer_version: None,
             cycle: Cycle::default(),
         }
     }
 
-    /// Accepts response heads that break HTTP syntax in ways mainstream
-    /// clients tolerate, where doing so cannot change message framing.
+    /// Accepts responses that break HTTP syntax in ways mainstream clients
+    /// tolerate, where doing so cannot change message framing.
     ///
     /// Only a [`Role::Client`] connection parses responses, so this has no
     /// effect on a server connection.
@@ -111,7 +120,9 @@ impl Connection {
     /// - drops field lines that are not valid fields, such as a name
     ///   containing `/`, instead of failing;
     /// - accepts whitespace between a field name and its colon;
-    /// - accepts more than one space between status-line elements.
+    /// - accepts more than one space between status-line elements;
+    /// - accepts spaces and tabs at the end of a chunk-size line in chunked
+    ///   content, such as `5 \r\n`.
     ///
     /// A connection that drops a field line is not reused, since the line
     /// may have framed the message.
@@ -125,13 +136,43 @@ impl Connection {
         self
     }
 
-    /// Returns the local actor's lifecycle state.
+    /// Accepts a received response that carries both `Transfer-Encoding`
+    /// and `Content-Length`, framing it by `Transfer-Encoding` alone.
+    ///
+    /// By default such a response fails, since RFC 9112 Section 6.3 says
+    /// it "ought to be handled as an error": it may be an attempt at
+    /// response splitting. With this option `Content-Length` is ignored,
+    /// whatever its value, as Section 6.3 item 3 defines, so
+    /// [`Response::content_length`](crate::Response::content_length) is
+    /// `None` for chunked content; the field stays in the headers. The
+    /// connection is not reused afterwards: [`Connection::keep_alive`]
+    /// becomes `false`, since the next message's boundary cannot be
+    /// trusted.
+    ///
+    /// This is independent of [`Connection::lenient`]. An HTTP/1.0 response
+    /// with `Transfer-Encoding` still fails (Section 6.1), and requests
+    /// carrying both fields are always rejected, so this has no effect on
+    /// a [`Role::Server`] connection.
+    #[must_use]
+    pub const fn transfer_encoding_overrides_content_length(mut self) -> Self {
+        self.transfer_encoding_overrides_content_length = true;
+        self
+    }
+
+    /// Returns the local actor's lifecycle state, a diagnostic view.
+    ///
+    /// Events, the two waits of [`NextEvent`](crate::NextEvent) and
+    /// [`Connection::keep_alive`] are enough to drive a connection; the
+    /// states explain where it stands, for logs, assertions and tests. Both
+    /// actors are back in [`State::Idle`] as soon as an exchange completes
+    /// on a connection that persists.
     #[must_use]
     pub fn local_state(&self) -> State {
         self.state.state(self.role)
     }
 
-    /// Returns the peer actor's lifecycle state.
+    /// Returns the peer actor's lifecycle state, a diagnostic view like
+    /// [`Connection::local_state`].
     #[must_use]
     pub fn peer_state(&self) -> State {
         self.state.state(self.role.peer())
@@ -140,18 +181,19 @@ impl Connection {
     /// Whether HTTP may continue on this connection after the current exchange.
     ///
     /// This becomes `false` once either actor requires closure, closes,
-    /// fails, or switches protocols. When it remains `true` after both
-    /// messages complete, [`Connection::start_next_cycle`] can reuse the
-    /// connection.
+    /// fails, or switches protocols, once the peer's EOF leaves no further
+    /// message to read, and once a client receives bytes that answer no
+    /// request. It never becomes `true` again. A final response sends
+    /// `Connection: close` exactly when this is `false`.
+    ///
+    /// When it is still `true` as the second of the two messages completes,
+    /// the connection starts the next cycle by itself: both actors return to
+    /// [`State::Idle`], a client may send its next request, and a server
+    /// reads the next one. When it is `false` by then, close the transport
+    /// after the exchange.
     #[must_use]
     pub fn keep_alive(&self) -> bool {
         self.state.keep_alive()
-            && [self.local_state(), self.peer_state()].iter().all(|state| {
-                !matches!(
-                    state,
-                    State::MustClose | State::Closed | State::Error | State::SwitchedProtocol
-                )
-            })
     }
 
     /// Returns the most recently parsed peer HTTP version.
@@ -166,17 +208,82 @@ impl Connection {
         self.cycle.waiting_for_continue
     }
 
-    /// Returns bytes that belong to a pipelined message or switched protocol,
-    /// plus whether transport EOF has already been received.
+    /// Number of received bytes buffered and not yet returned in events.
+    ///
+    /// The connection buffers only what it cannot yet turn into an event,
+    /// such as a partial head, and pipelined messages waiting behind the
+    /// current exchange. A caller can bound its memory by not reading the
+    /// transport while this is large.
     #[must_use]
-    pub fn trailing_data(&self) -> (&[u8], bool) {
-        (self.input.as_slice(), self.eof)
+    pub fn buffered_len(&self) -> usize {
+        self.input.as_slice().len()
+    }
+
+    /// RFC 9112 Section 9.2: bytes received while a client has no response
+    /// due close the connection unless they are only empty lines. Returns
+    /// how many buffered bytes are such lines, or `None` if anything else is
+    /// buffered. A final CR may begin another empty line, so it stays.
+    /// https://www.rfc-editor.org/rfc/rfc9112.html#section-9.2
+    fn idle_empty_lines(&self) -> Option<usize> {
+        let data = self.input.as_slice();
+        let lines = data.strip_suffix(b"\r").unwrap_or(data);
+        only_empty_lines(lines).then_some(lines.len())
+    }
+
+    /// Whether a client has no response to read: it has no request
+    /// outstanding, or the response to its request is complete.
+    fn no_response_due(&self) -> bool {
+        self.role == Role::Client
+            && (self.local_state() == State::Idle
+                || matches!(self.peer_state(), State::Done | State::MustClose))
+    }
+
+    /// RFC 9112 Sections 6.3 and 9.2: a client must not process bytes that
+    /// follow a complete response, or arrive with no request outstanding, as
+    /// a response, so message delimitation is lost and reuse ends.
+    /// https://www.rfc-editor.org/rfc/rfc9112.html#section-6.3
+    fn end_reuse_on_unsolicited_bytes(&mut self) {
+        if self.no_response_due() && self.idle_empty_lines().is_none() {
+            self.state.disable_keep_alive();
+        }
+    }
+
+    /// HTTP input is over once the peer closed or failed, or the next
+    /// protocol took the connection; reading it further is a caller error.
+    fn check_receiving(&self) -> Result<(), LocalProtocolError> {
+        if self.switched || matches!(self.peer_state(), State::Closed | State::Error) {
+            return Err(self.receiving_error());
+        }
+        Ok(())
+    }
+
+    #[cold]
+    fn receiving_error(&self) -> LocalProtocolError {
+        match self.peer_state() {
+            State::Closed => local("the peer has closed the connection"),
+            State::Error => local("the peer broke the protocol; the connection failed"),
+            _ => local("the connection has switched protocols"),
+        }
+    }
+
+    /// Starts the next cycle once both messages are complete and the
+    /// connection persists; otherwise leaves the exchange as it is.
+    fn finish_cycle(&mut self) {
+        if self.state.try_reset_cycle() {
+            self.cycle = Cycle::default();
+        }
     }
 
     fn advance_peer(&mut self, event: StateEvent) -> Result<(), RemoteProtocolError> {
         self.state
             .process_event(self.role.peer(), event)
-            .map_err(|_| remote("event is invalid in the peer state", Some(400)))
+            .map_err(|_| {
+                remote(
+                    ErrorKind::Unexpected,
+                    "event is invalid in the peer state",
+                    Some(400),
+                )
+            })
     }
 
     fn advance_local(&mut self, event: StateEvent) -> Result<(), LocalProtocolError> {
@@ -218,13 +325,15 @@ impl Connection {
         &self,
         status: StatusCode,
         version: Version,
+        fields: &Fields,
         headers: &Headers,
     ) -> Option<StateEvent> {
         if status.as_u16() != 101 {
             return Some(StateEvent::InformationalResponse);
         }
-        (!self.cycle.continue_before_upgrade && self.valid_upgrade_response(version, headers))
-            .then_some(StateEvent::ProtocolSwitch(SwitchKind::Upgrade))
+        (!self.cycle.continue_before_upgrade
+            && self.valid_upgrade_response(version, fields, headers))
+        .then_some(StateEvent::ProtocolSwitch(SwitchKind::Upgrade))
     }
 
     // The `record_*` methods update the cycle after a message, sent or
@@ -249,6 +358,7 @@ impl Connection {
     }
 
     fn record_informational(&mut self, status: StatusCode) {
+        self.cycle.informational_received = true;
         if status.as_u16() == 100 {
             self.cycle.waiting_for_continue = false;
             self.cycle.continue_before_upgrade = false;
@@ -261,9 +371,9 @@ impl Connection {
         self.cycle.upgrade_proposals.clear();
     }
 
-    fn valid_upgrade_response(&self, version: Version, headers: &Headers) -> bool {
+    fn valid_upgrade_response(&self, version: Version, fields: &Fields, headers: &Headers) -> bool {
         version == Version::Http11
-            && has_token(headers, b"connection", b"upgrade")
+            && fields.upgrade
             && upgrade_protocols(headers).is_some_and(|selected| {
                 !selected.is_empty()
                     && selected.iter().all(|selected| {
@@ -273,32 +383,6 @@ impl Connection {
                             .any(|offered| protocol_matches(offered, selected))
                     })
             })
-    }
-
-    /// Resets a completed exchange, including to drain messages buffered before EOF.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`LocalProtocolError`] unless both actors completed a reusable
-    /// HTTP exchange with no pending switch. A client also refuses reuse, and
-    /// disables keep-alive, when peer bytes follow the complete response.
-    pub fn start_next_cycle(&mut self) -> Result<(), LocalProtocolError> {
-        // RFC 9112 Section 6.3: a client must not process bytes that follow
-        // a complete response as a separate response.
-        if self.role == Role::Client
-            && self.peer_state() == State::Done
-            && !self.input.as_slice().is_empty()
-        {
-            self.state.disable_keep_alive();
-            return Err(local(
-                "unsolicited bytes follow the response; the connection is not reusable",
-            ));
-        }
-        self.state
-            .start_next_cycle()
-            .map_err(|_| local("connection is not reusable"))?;
-        self.cycle = Cycle::default();
-        Ok(())
     }
 
     /// Marks the local protocol actor as closed.
@@ -326,4 +410,30 @@ fn request_event(method: &Method, upgrades: &[Vec<u8>]) -> StateEvent {
 /// content.
 fn content_forbidden(method: &Method, framing: Framing) -> bool {
     framing != Framing::Fixed(0) && [Method::CONNECT, Method::TRACE].contains(method)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::NextEvent;
+
+    #[test]
+    fn a_drained_receive_buffer_releases_a_large_allocation() {
+        let body = vec![b'a'; 1 << 20];
+        let mut server = Connection::new(Role::Server, Limits::default());
+        server
+            .receive_data(
+                format!(
+                    "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\n\r\n",
+                    body.len()
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+        server.receive_data(&body).unwrap();
+
+        while server.next_event().unwrap() != NextEvent::NeedData {}
+
+        assert!(server.input.capacity() <= Limits::default().max_head_bytes);
+    }
 }

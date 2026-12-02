@@ -4,8 +4,8 @@
 //! owns writing the suggested error response and actually closing its transport.
 
 use h11r::{
-    Connection, Event, Headers, Limits, Method, NextEvent, RemoteProtocolError, Request, Response,
-    Role, State, StatusCode, Version,
+    Connection, ErrorKind, Event, Headers, Limits, Method, NextEvent, ProtocolError, Request,
+    Response, Role, State, StatusCode, Version,
 };
 
 fn headers<const N: usize>(fields: [(&[u8], &[u8]); N]) -> Headers {
@@ -13,25 +13,16 @@ fn headers<const N: usize>(fields: [(&[u8], &[u8]); N]) -> Headers {
 }
 
 fn request(method: Method, fields: Headers) -> Request {
-    Request {
-        target: if method == Method::CONNECT {
-            b"example.test:443".to_vec()
-        } else {
-            b"/".to_vec()
-        },
-        method,
-        headers: fields,
-        http_version: Version::Http11,
-    }
+    let target: &[u8] = if method == Method::CONNECT {
+        b"example.test:443"
+    } else {
+        b"/"
+    };
+    Request::new(method, target, fields)
 }
 
 fn response(status: u16, fields: Headers) -> Response {
-    Response {
-        status: StatusCode::from_u16(status).unwrap(),
-        reason: Vec::new(),
-        headers: fields,
-        http_version: Version::Http11,
-    }
+    Response::new(StatusCode::from_u16(status).unwrap(), fields)
 }
 
 fn event(connection: &mut Connection) -> Event<'_> {
@@ -74,9 +65,16 @@ struct Received {
     informational: Vec<Response>,
     body: Vec<u8>,
     ends: Vec<Headers>,
+    switched: Option<Vec<u8>>,
 }
 
-fn drain(connection: &mut Connection, received: &mut Received) -> Result<(), RemoteProtocolError> {
+/// Whether both actors are idle: no exchange has begun, or the last one
+/// completed and the connection started its next cycle.
+fn idle(connection: &Connection) -> bool {
+    (connection.local_state(), connection.peer_state()) == (State::Idle, State::Idle)
+}
+
+fn drain(connection: &mut Connection, received: &mut Received) -> Result<(), ProtocolError> {
     loop {
         match connection.next_event()? {
             NextEvent::Event(Event::Request(head)) => received.requests.push(head),
@@ -86,20 +84,27 @@ fn drain(connection: &mut Connection, received: &mut Received) -> Result<(), Rem
             }
             NextEvent::Event(Event::Data(data)) => received.body.extend_from_slice(data.data),
             NextEvent::Event(Event::EndOfMessage(end)) => received.ends.push(end.trailers),
-            NextEvent::Event(Event::ConnectionClosed) | NextEvent::NeedData | NextEvent::Paused => {
+            NextEvent::Event(Event::ProtocolSwitched(switched)) => {
+                received.switched = Some(switched.trailing_data.to_vec());
+                return Ok(());
+            }
+            NextEvent::Event(Event::ConnectionClosed)
+            | NextEvent::NeedData
+            | NextEvent::NeedResponse => {
                 return Ok(());
             }
         }
     }
 }
 
-fn feed(
-    connection: &mut Connection,
-    wire: &[u8],
-    size: usize,
-) -> Result<Received, RemoteProtocolError> {
+fn feed(connection: &mut Connection, wire: &[u8], size: usize) -> Result<Received, ProtocolError> {
     let mut received = Received::default();
     for part in wire.chunks(size) {
+        // After a switch the caller reads for the next protocol.
+        if let Some(switched) = &mut received.switched {
+            switched.extend_from_slice(part);
+            continue;
+        }
         connection.receive_data(part).unwrap();
         drain(connection, &mut received)?;
     }
@@ -121,17 +126,17 @@ fn message(role: Role, fields: &[u8], body: &[u8]) -> Vec<u8> {
     [start, fields, b"\r\n", body].concat()
 }
 
-fn rejected(role: Role, wire: &[u8], status: u16) {
+fn rejected(role: Role, wire: &[u8], kind: ErrorKind, status: u16) {
     for size in [1, wire.len()] {
         let mut connection = peer(role);
         let error = feed(&mut connection, wire, size).expect_err("malformed message accepted");
+        assert_eq!(error.kind(), Some(kind), "{wire:?}");
         assert_eq!(
             error.suggested_status_code(),
             (role == Role::Server).then_some(status)
         );
         assert_eq!(connection.peer_state(), State::Error);
         assert!(!connection.keep_alive());
-        assert!(connection.start_next_cycle().is_err());
     }
 }
 
@@ -168,17 +173,20 @@ fn bare_cr_is_rejected_from_peer_elements() {
         rejected(
             role,
             &message(role, b"X: a\rb\r\nContent-Length: 0\r\n", b""),
+            ErrorKind::Malformed,
             400,
         );
     }
     rejected(
         Role::Server,
         b"GET /bad\rpath HTTP/1.1\r\nHost: x\r\n\r\n",
+        ErrorKind::Malformed,
         400,
     );
     rejected(
         Role::Client,
         b"HTTP/1.1 200 O\rK\r\nContent-Length: 0\r\n\r\n",
+        ErrorKind::Malformed,
         400,
     );
 }
@@ -208,11 +216,12 @@ fn whitespace_before_first_field_is_rejected() {
         b"GET / HTTP/1.1\r\n Host: hidden\r\nHost: x\r\n\r\n".as_slice(),
         b"GET / HTTP/1.1\r\n\tX: hidden\r\nHost: x\r\n\r\n",
     ] {
-        rejected(Role::Server, wire, 400);
+        rejected(Role::Server, wire, ErrorKind::Malformed, 400);
     }
     rejected(
         Role::Client,
         b"HTTP/1.1 200 OK\r\n X: hidden\r\nContent-Length: 0\r\n\r\n",
+        ErrorKind::Malformed,
         400,
     );
 }
@@ -224,7 +233,7 @@ fn version_and_start_line_syntax() {
         b"GET / http/1.1\r\nHost: x\r\n\r\n".as_slice(),
         b"GET\t/ HTTP/1.1\r\nHost: x\r\n\r\n",
     ] {
-        rejected(Role::Server, wire, 400);
+        rejected(Role::Server, wire, ErrorKind::Malformed, 400);
     }
     for wire in [
         b"http/1.1 200 OK\r\n\r\n".as_slice(),
@@ -232,7 +241,7 @@ fn version_and_start_line_syntax() {
         b"HTTP/1.1 20 OK\r\n\r\n",
         b"HTTP/1.1 2000 OK\r\n\r\n",
     ] {
-        rejected(Role::Client, wire, 400);
+        rejected(Role::Client, wire, ErrorKind::Malformed, 400);
     }
 }
 
@@ -296,6 +305,7 @@ fn invalid_request_targets_are_not_processed() {
         rejected(
             Role::Server,
             &[b"GET ", target, b" HTTP/1.1\r\nHost: x\r\n\r\n"].concat(),
+            ErrorKind::Malformed,
             400,
         );
     }
@@ -317,11 +327,13 @@ fn host_required_on_outbound_and_absolute_requests() {
         rejected(
             Role::Server,
             &[b"GET ", target, b" HTTP/1.1\r\n\r\n"].concat(),
+            ErrorKind::Malformed,
             400,
         );
         rejected(
             Role::Server,
             &[b"GET ", target, b" HTTP/1.1\r\nHost: x\r\nhOsT: x\r\n\r\n"].concat(),
+            ErrorKind::Malformed,
             400,
         );
     }
@@ -330,10 +342,10 @@ fn host_required_on_outbound_and_absolute_requests() {
 // RFC 9112 §4: the empty reason still needs its preceding SP; reason text has no framing semantics.
 #[test]
 fn empty_and_misleading_reason_phrases() {
+    let mut empty = response(204, Headers::new());
+    empty.reason.clear();
     assert_eq!(
-        server("GET")
-            .send_response(response(204, Headers::new()))
-            .unwrap(),
+        server("GET").send_response(empty).unwrap(),
         b"HTTP/1.1 204 \r\n\r\n"
     );
     for wire in [
@@ -356,6 +368,7 @@ fn whitespace_before_colon() {
         rejected(
             Role::Server,
             &[b"GET / HTTP/1.1\r\n", name, b": x\r\n\r\n"].concat(),
+            ErrorKind::Malformed,
             400,
         );
     }
@@ -367,6 +380,7 @@ fn whitespace_before_colon() {
                 b"Transfer-Encoding: chunked\r\n",
                 b"0\r\nX : y\r\n\r\n",
             ),
+            ErrorKind::Malformed,
             400,
         );
     }
@@ -422,6 +436,7 @@ fn ambiguous_framing_is_rejected_and_closed() {
                 b"Transfer-Encoding: chunked\r\nContent-Length: 1\r\n",
                 b"0\r\n\r\n",
             ),
+            ErrorKind::Framing,
             400,
         );
     }
@@ -496,13 +511,18 @@ fn bodyless_framing_metadata_can_be_sent() {
 // RFC 9112 §§6.1, 6.3(4): invalid request transfer coding gets 400/close, unsupported final-chunked gets 501.
 #[test]
 fn invalid_request_transfer_coding_closes() {
-    for (coding, status) in [
-        (b"gzip".as_slice(), 400),
-        (b"chunked, gzip", 400),
-        (b"gzip, chunked", 501),
+    for (coding, kind, status) in [
+        (b"gzip".as_slice(), ErrorKind::Framing, 400),
+        (b"chunked, gzip", ErrorKind::Framing, 400),
+        (b"gzip, chunked", ErrorKind::Unsupported, 501),
     ] {
         let fields = [b"Transfer-Encoding: ".as_slice(), coding, b"\r\n"].concat();
-        rejected(Role::Server, &message(Role::Server, &fields, b""), status);
+        rejected(
+            Role::Server,
+            &message(Role::Server, &fields, b""),
+            kind,
+            status,
+        );
     }
 }
 
@@ -541,9 +561,8 @@ fn connect_client_ignores_framing_and_preserves_tunnel_bytes() {
             assert_eq!(got.responses.len(), 1);
             assert!(got.body.is_empty());
             assert_eq!(client.peer_state(), State::SwitchedProtocol);
-            assert_eq!(client.trailing_data().0, b"tunnel");
-            assert_eq!(client.next_event().unwrap(), NextEvent::Paused);
-            assert!(client.start_next_cycle().is_err());
+            assert_eq!(got.switched.as_deref(), Some(b"tunnel".as_slice()));
+            assert!(got.ends.is_empty());
         }
         for fields in [
             headers([(b"Content-Length", b"0")]),
@@ -571,7 +590,7 @@ fn invalid_content_lengths_poison_the_connection() {
             b"Content-Length:\r\n",
             b"Content-Length: 1\r\nContent-Length: 2\r\n",
         ] {
-            rejected(role, &message(role, fields, b""), 400);
+            rejected(role, &message(role, fields, b""), ErrorKind::Framing, 400);
         }
     }
 }
@@ -603,7 +622,8 @@ fn requests_are_never_close_delimited() {
         let got = feed(&mut server, wire, size).unwrap();
         assert!(got.body.is_empty());
         assert_eq!(got.ends.len(), 1);
-        assert_eq!(server.trailing_data().0, b"next");
+        assert_eq!(server.next_event().unwrap(), NextEvent::NeedResponse);
+        assert_eq!(server.buffered_len(), 4);
     }
     let mut client = Connection::new(Role::Client, Limits::default());
     client
@@ -629,7 +649,11 @@ fn truncated_messages_are_incomplete() {
                 let mut connection = peer(role);
                 assert!(feed(&mut connection, &wire, size).unwrap().ends.is_empty());
                 connection.receive_data(b"").unwrap();
-                assert!(connection.next_event().is_err(), "{wire:?}");
+                assert_eq!(
+                    connection.next_event().unwrap_err().kind(),
+                    Some(ErrorKind::Truncated),
+                    "{wire:?}"
+                );
                 assert!(!connection.keep_alive());
             }
         }
@@ -639,7 +663,10 @@ fn truncated_messages_are_incomplete() {
             let got = feed(&mut connection, &wire[..wire.len() - 1], size).unwrap();
             assert!(got.requests.is_empty() && got.responses.is_empty());
             connection.receive_data(b"").unwrap();
-            assert!(connection.next_event().is_err());
+            assert_eq!(
+                connection.next_event().unwrap_err().kind(),
+                Some(ErrorKind::Truncated)
+            );
         }
     }
 }
@@ -676,6 +703,7 @@ fn invalid_chunk_framing_and_overflow() {
             rejected(
                 role,
                 &message(role, b"Transfer-Encoding: chunked\r\n", body),
+                ErrorKind::Framing,
                 400,
             );
         }
@@ -694,8 +722,9 @@ fn transfer_coding_parameters_are_errors() {
                 b"",
             );
             for size in [1, wire.len()] {
-                if feed(&mut peer(role), &wire, size).is_ok() {
-                    accepted.push((role, coding, size));
+                match feed(&mut peer(role), &wire, size) {
+                    Err(error) => assert_eq!(error.kind(), Some(ErrorKind::Framing)),
+                    Ok(_) => accepted.push((role, coding, size)),
                 }
             }
         }
@@ -804,7 +833,10 @@ fn incomplete_request_can_receive_error_response() {
     )
     .unwrap();
     server.receive_data(b"").unwrap();
-    assert!(server.next_event().is_err());
+    assert_eq!(
+        server.next_event().unwrap_err().kind(),
+        Some(ErrorKind::Truncated)
+    );
     let wire = server
         .send_response(response(400, headers([(b"Content-Length", b"0")])))
         .unwrap();
@@ -823,11 +855,12 @@ fn unsolicited_response_is_not_valid() {
     let mut accepted = Vec::new();
     for size in [1, wire.len()] {
         let mut client = Connection::new(Role::Client, Limits::default());
-        let got = feed(&mut client, wire, size);
-        if got.is_ok() {
-            accepted.push((size, got));
-        } else {
-            assert!(!client.keep_alive());
+        match feed(&mut client, wire, size) {
+            Err(error) => {
+                assert_eq!(error.kind(), Some(ErrorKind::Unexpected));
+                assert!(!client.keep_alive());
+            }
+            got => accepted.push((size, got)),
         }
     }
     assert!(
@@ -852,7 +885,7 @@ fn client_declines_pipelining() {
     )
     .unwrap();
     assert_eq!(got.body, b"x");
-    client.start_next_cycle().unwrap();
+    assert!(idle(&client));
 }
 
 // RFC 9112 §9.3: neither side may reuse a connection before consuming its complete peer message.
@@ -865,14 +898,14 @@ fn unread_response_prevents_reuse() {
         1,
     )
     .unwrap();
-    assert!(client.start_next_cycle().is_err());
+    assert!(!idle(&client));
     assert!(
         client
             .send_request(request(Method::GET, headers([(b"Host", b"x")])))
             .is_err()
     );
     assert_eq!(feed(&mut client, b"y", 1).unwrap().ends.len(), 1);
-    client.start_next_cycle().unwrap();
+    assert!(idle(&client));
 }
 
 // RFC 9112 §9.6: a server receiving/sending close must not process subsequent pipelined requests.
@@ -900,8 +933,9 @@ fn close_stops_a_server_pipeline() {
                 .unwrap();
             server.end_of_message(Headers::new()).unwrap();
             assert!(!server.keep_alive());
-            assert!(server.start_next_cycle().is_err());
-            assert_eq!(server.next_event().unwrap(), NextEvent::Paused);
+            assert!(!idle(&server));
+            assert_eq!(server.next_event().unwrap(), NextEvent::NeedData);
+            assert_eq!(server.buffered_len(), 0);
         }
     }
 }
@@ -992,7 +1026,7 @@ fn invalid_field_octets_are_rejected() {
             b"X: a\x01b\r\n",
             b"X: a\x7fb\r\n",
         ] {
-            rejected(role, &message(role, fields, b""), 400);
+            rejected(role, &message(role, fields, b""), ErrorKind::Malformed, 400);
         }
     }
 }
@@ -1222,8 +1256,8 @@ fn upgrade_selection_and_decline() {
         .unwrap();
     wire.extend(server.end_of_message(Headers::new()).unwrap());
     feed(&mut client, &wire, 1).unwrap();
-    client.start_next_cycle().unwrap();
-    server.start_next_cycle().unwrap();
+    assert!(idle(&client));
+    assert!(idle(&server));
 }
 
 // RFC 9110 §7.8: a 426 response MUST carry Upgrade identifying acceptable protocols.
@@ -1297,6 +1331,7 @@ fn content_length_overflow_is_rejected() {
                 b"Content-Length: 999999999999999999999999999999999999999\r\n",
                 b"",
             ),
+            ErrorKind::Framing,
             400,
         );
     }
@@ -1423,12 +1458,12 @@ fn continue_requires_final_response() {
         .unwrap();
     assert_eq!(server.local_state(), State::SendResponse);
     feed(&mut server, b"x", 1).unwrap();
-    assert!(server.start_next_cycle().is_err());
+    assert!(!idle(&server));
     server
         .send_response(response(200, headers([(b"Content-Length", b"0")])))
         .unwrap();
     server.end_of_message(Headers::new()).unwrap();
-    server.start_next_cycle().unwrap();
+    assert!(idle(&server));
 }
 
 // RFC 9110 §15.2: parse multiple unsolicited 1xx before the final response, without body/trailers.
@@ -1493,5 +1528,5 @@ fn timeout_response_closes_incomplete_request() {
             .any(|w| w == b"Connection: close")
     );
     assert!(!server.keep_alive());
-    assert!(server.start_next_cycle().is_err());
+    assert!(!idle(&server));
 }

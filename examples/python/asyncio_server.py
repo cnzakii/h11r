@@ -53,7 +53,7 @@ class AsyncHTTPConnection:
             # A single TCP read can contain several HTTP events or pipelined
             # requests. Drain h11r's existing buffer before awaiting more I/O.
             event = self.protocol.next_event()
-            if event is not h11r.ReceiveStatus.NEED_DATA:
+            if event is not h11r.NEED_DATA:
                 return event
 
             # wait_for supplies an idle-read timeout without coupling h11r to
@@ -89,15 +89,16 @@ class AsyncHTTPConnection:
             if isinstance(event, h11r.Request):
                 request = event
 
+                # Refuse a declared body over the limit before inviting the
+                # client to send it. A chunked body has no declared length
+                # (content_length is None), so the Data branch counts its bytes.
+                if (request.content_length or 0) > MAX_REQUEST_BODY:
+                    raise RequestTooLarge
+
                 # A client using Expect: 100-continue may wait before sending
                 # its body. Acknowledging here prevents both peers deadlocking.
                 if self.protocol.client_is_waiting_for_100_continue:
-                    await self.write(
-                        self.protocol.send_informational_response(
-                            100,
-                            reason="Continue",
-                        )
-                    )
+                    await self.write(self.protocol.send_informational_response(100))
             elif isinstance(event, h11r.Data):
                 if len(body) + len(event.data) > MAX_REQUEST_BODY:
                     raise RequestTooLarge
@@ -110,12 +111,9 @@ class AsyncHTTPConnection:
                 if request is None:
                     return None
                 raise ConnectionError("peer closed before finishing the request")
-            elif event is h11r.ReceiveStatus.PAUSED:
-                # PAUSED is not a request for more network data. It means the
-                # current response must finish before a buffered pipelined
-                # request can be exposed.
-                raise RuntimeError("HTTP parsing paused inside an active request")
             else:
+                # This includes NEED_RESPONSE, which cannot be returned here:
+                # every response is finished before the next request is read.
                 raise RuntimeError(f"unexpected server event: {event!r}")
         # --8<-- [end:read_request]
 
@@ -140,13 +138,7 @@ class AsyncHTTPConnection:
 
         # Keep the three protocol actions visible: response head, body, and
         # message boundary each advance the h11r state machine.
-        await self.write(
-            self.protocol.send_response(
-                status_code,
-                headers,
-                reason=HTTPStatus(status_code).phrase,
-            )
-        )
+        await self.write(self.protocol.send_response(status_code, headers))
         # HEAD carries the headers a GET would have produced, including its
         # Content-Length, but never sends the representation body itself.
         if body and not head_only:
@@ -235,12 +227,11 @@ async def handle_connection(
             )
 
             # --8<-- [start:reuse]
+            # The response is complete. When the connection persists, h11r has
+            # already started the next cycle, and the loop reads the next
+            # request, including one pipelined behind this one.
             if not connection.protocol.keep_alive:
                 break
-
-            # This releases a buffered pipelined request, if one arrived in the
-            # same read. h11r still exposes it only after the prior response.
-            connection.protocol.start_next_cycle()
             # --8<-- [end:reuse]
     except (ConnectionError, h11r.LocalProtocolError) as error:
         print(f"connection failed: {peer}: {error}")

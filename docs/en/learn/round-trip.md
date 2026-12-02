@@ -74,8 +74,8 @@ leave the client describing a message the server never received.
 
 Ask h11r for an event before reading the socket. One `recv()` may have
 delivered several events, and reading again while they wait could block.
-`ReceiveStatus.NEED_DATA` says no complete event is buffered, so only then
-does the helper read.
+`h11r.NEED_DATA` says no complete event is buffered, so only then does the
+helper read.
 
 When the peer closes, `recv()` returns `b""`. Passing it to `receive_data()`
 lets h11r tell a clean close from a truncated message.
@@ -91,10 +91,9 @@ How the transport splits the bytes decides how many `Data` events arrive, so
 the server collects the body until `EndOfMessage`. `ConnectionClosed` means
 the client closed before the request ended.
 
-`PAUSED` is the other `ReceiveStatus`: h11r stops at the end of a request or
-response until the current exchange is finished, and more bytes cannot move it
-on. [Reuse a connection](../guides/connection-reuse.md) shows where it
-appears.
+`NEED_DATA` is one of two waits. The other, `NEED_RESPONSE`, tells a server
+to finish its response before anything else can be delivered;
+[Reuse a connection](../guides/connection-reuse.md) shows where it appears.
 
 ## Send the response
 
@@ -124,8 +123,10 @@ a client must not mistake one for it.
 
 An HTTP/1.1 connection carries one request and response after another
 ([RFC 9112 §9.3](https://www.rfc-editor.org/rfc/rfc9112#section-9.3)).
-`start_next_cycle()` returns both endpoints to `State.IDLE` once their request
-and response are complete; the sockets stay open.
+Once the request and the response are both complete, each endpoint is ready
+for the next exchange by itself; the sockets stay open. `keep_alive` says
+whether the exchange allows that, so check it before sending another
+request.
 
 To see the body travel, change the highlighted lines of the request to send
 `b"hello"` with a `Content-Length` of `5`:
@@ -142,7 +143,8 @@ Run the program again; the second line now ends with `b'hello'`.
 - Pass `b""` to `receive_data()` when the transport reaches end of file.
 - A body arrives as any number of `Data` events; `EndOfMessage` ends the
   message.
-- `start_next_cycle()` reuses the connection once both messages are complete.
+- Once both messages are complete and `keep_alive` is true, the connection is
+  ready for the next request.
 
 ## Next steps
 

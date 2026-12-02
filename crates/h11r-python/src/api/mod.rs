@@ -2,11 +2,10 @@
 
 use h11r as core;
 use h11r::StatusCode;
-use pyo3::PyTypeInfo;
-use pyo3::exceptions::{PyException, PyOverflowError, PyValueError};
+use pyo3::exceptions::{PyException, PyOverflowError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
-use pyo3::types::{PyAny, PyModule};
+use pyo3::types::{PyAny, PyDict, PyModule};
 
 mod buffers;
 mod connection;
@@ -22,119 +21,115 @@ pyo3::create_exception!(h11r, ProtocolError, PyException);
 pyo3::create_exception!(h11r, LocalProtocolError, ProtocolError);
 pyo3::create_exception!(h11r, RemoteProtocolError, ProtocolError);
 
-#[pyclass(
-    name = "Role",
-    module = "h11r",
-    eq,
-    hash,
-    frozen,
-    rename_all = "SCREAMING_SNAKE_CASE",
-    from_py_object
-)]
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
-enum PyRole {
-    Client,
-    Server,
+/// A Python `enum.Enum` class created when the module loads, and its members
+/// in declaration order, each beside the Rust value it stands for, so the one
+/// table defines both the Python class and the conversions.
+pub(super) struct PyEnum<T: 'static> {
+    name: &'static str,
+    members: &'static [(T, &'static str)],
+    cell: PyOnceLock<(Py<PyAny>, Vec<Py<PyAny>>)>,
 }
 
-impl From<PyRole> for core::Role {
-    fn from(value: PyRole) -> Self {
-        match value {
-            PyRole::Client => Self::Client,
-            PyRole::Server => Self::Server,
+impl<T: Copy + PartialEq> PyEnum<T> {
+    const fn new(name: &'static str, members: &'static [(T, &'static str)]) -> Self {
+        Self {
+            name,
+            members,
+            cell: PyOnceLock::new(),
         }
+    }
+
+    fn get(&self, py: Python<'_>) -> PyResult<&(Py<PyAny>, Vec<Py<PyAny>>)> {
+        self.cell.get_or_try_init(py, || {
+            let kwargs = PyDict::new(py);
+            kwargs.set_item("module", "h11r")?;
+            kwargs.set_item("qualname", self.name)?;
+            let names: Vec<_> = self.members.iter().map(|(_, name)| *name).collect();
+            let class = py
+                .import("enum")?
+                .getattr("Enum")?
+                .call((self.name, names), Some(&kwargs))?;
+            let members = self
+                .members
+                .iter()
+                .map(|(_, name)| Ok(class.getattr(*name)?.unbind()))
+                .collect::<PyResult<_>>()?;
+            Ok((class.unbind(), members))
+        })
+    }
+
+    /// The member for `value`, or `None` for a value without one, such as
+    /// an `ErrorKind` added to the core before it has a Python member.
+    pub(super) fn member(&self, py: Python<'_>, value: T) -> PyResult<Py<PyAny>> {
+        let members = &self.get(py)?.1;
+        Ok(self
+            .members
+            .iter()
+            .position(|(member, _)| *member == value)
+            .map_or_else(|| py.None(), |index| members[index].clone_ref(py)))
+    }
+
+    /// The Rust value of `value`, if it is one of the members.
+    fn value_of(&self, value: &Bound<'_, PyAny>) -> PyResult<Option<T>> {
+        let members = &self.get(value.py())?.1;
+        Ok(members
+            .iter()
+            .position(|member| value.is(member))
+            .map(|index| self.members[index].0))
     }
 }
 
-#[pyclass(
-    name = "State",
-    module = "h11r",
-    eq,
-    hash,
-    frozen,
-    rename_all = "SCREAMING_SNAKE_CASE"
-)]
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-enum PyState {
-    Idle,
-    SendResponse,
-    SendBody,
-    Done,
-    MightSwitchProtocol,
-    SwitchedProtocol,
-    MustClose,
-    Closed,
-    Error,
-}
-
-impl From<core::State> for PyState {
-    fn from(value: core::State) -> Self {
-        match value {
-            core::State::Idle => Self::Idle,
-            core::State::SendResponse => Self::SendResponse,
-            core::State::SendBody => Self::SendBody,
-            core::State::Done => Self::Done,
-            core::State::MightSwitchProtocol => Self::MightSwitchProtocol,
-            core::State::SwitchedProtocol => Self::SwitchedProtocol,
-            core::State::MustClose => Self::MustClose,
-            core::State::Closed => Self::Closed,
-            core::State::Error => Self::Error,
-        }
-    }
-}
-
-#[pyclass(
-    name = "ReceiveStatus",
-    module = "h11r",
-    eq,
-    hash,
-    frozen,
-    rename_all = "SCREAMING_SNAKE_CASE"
-)]
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-enum PyReceiveStatus {
+/// The two waits of `next_event()`, which have no Rust enum of their own.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Wait {
     NeedData,
-    Paused,
+    NeedResponse,
 }
 
-#[pymethods]
-impl PyRole {
-    #[getter]
-    const fn name(&self) -> &'static str {
-        match self {
-            Self::Client => "CLIENT",
-            Self::Server => "SERVER",
-        }
-    }
-}
+pub(super) static ROLE: PyEnum<core::Role> = PyEnum::new(
+    "Role",
+    &[
+        (core::Role::Client, "CLIENT"),
+        (core::Role::Server, "SERVER"),
+    ],
+);
+pub(super) static STATE: PyEnum<core::State> = PyEnum::new(
+    "State",
+    &[
+        (core::State::Idle, "IDLE"),
+        (core::State::SendResponse, "SEND_RESPONSE"),
+        (core::State::SendBody, "SEND_BODY"),
+        (core::State::Done, "DONE"),
+        (core::State::MightSwitchProtocol, "MIGHT_SWITCH_PROTOCOL"),
+        (core::State::SwitchedProtocol, "SWITCHED_PROTOCOL"),
+        (core::State::MustClose, "MUST_CLOSE"),
+        (core::State::Closed, "CLOSED"),
+        (core::State::Error, "ERROR"),
+    ],
+);
+pub(super) static RECEIVE_STATUS: PyEnum<Wait> = PyEnum::new(
+    "ReceiveStatus",
+    &[
+        (Wait::NeedData, "NEED_DATA"),
+        (Wait::NeedResponse, "NEED_RESPONSE"),
+    ],
+);
+pub(super) static ERROR_KIND: PyEnum<core::ErrorKind> = PyEnum::new(
+    "ErrorKind",
+    &[
+        (core::ErrorKind::Malformed, "MALFORMED"),
+        (core::ErrorKind::Framing, "FRAMING"),
+        (core::ErrorKind::Unsupported, "UNSUPPORTED"),
+        (core::ErrorKind::TooLarge, "TOO_LARGE"),
+        (core::ErrorKind::Truncated, "TRUNCATED"),
+        (core::ErrorKind::NoResponse, "NO_RESPONSE"),
+        (core::ErrorKind::Unexpected, "UNEXPECTED"),
+    ],
+);
 
-#[pymethods]
-impl PyState {
-    #[getter]
-    const fn name(&self) -> &'static str {
-        match self {
-            Self::Idle => "IDLE",
-            Self::SendResponse => "SEND_RESPONSE",
-            Self::SendBody => "SEND_BODY",
-            Self::Done => "DONE",
-            Self::MightSwitchProtocol => "MIGHT_SWITCH_PROTOCOL",
-            Self::SwitchedProtocol => "SWITCHED_PROTOCOL",
-            Self::MustClose => "MUST_CLOSE",
-            Self::Closed => "CLOSED",
-            Self::Error => "ERROR",
-        }
-    }
-}
-
-#[pymethods]
-impl PyReceiveStatus {
-    #[getter]
-    const fn name(&self) -> &'static str {
-        match self {
-            Self::NeedData => "NEED_DATA",
-            Self::Paused => "PAUSED",
-        }
-    }
+fn role(value: &Bound<'_, PyAny>) -> PyResult<core::Role> {
+    ROLE.value_of(value)?
+        .ok_or_else(|| PyTypeError::new_err("role must be a Role member"))
 }
 
 fn status(value: &Bound<'_, PyAny>) -> PyResult<StatusCode> {
@@ -152,30 +147,37 @@ fn local_error(error: core::LocalProtocolError) -> PyErr {
 }
 
 fn remote_error(py: Python<'_>, error: core::RemoteProtocolError) -> PyErr {
-    let status = error.suggested_status_code();
     let exception = RemoteProtocolError::new_err(error.to_string());
-    if let Err(set_error) = exception.value(py).setattr("suggested_status_code", status) {
-        return set_error;
+    let value = exception.value(py);
+    let set = || {
+        value.setattr("kind", ERROR_KIND.member(py, error.kind())?)?;
+        value.setattr("suggested_status_code", error.suggested_status_code())
+    };
+    match set() {
+        Ok(()) => exception,
+        Err(error) => error,
     }
-    exception
 }
 
-/// Returns a class attribute, looking it up once per process.
-fn cached_member<T: PyTypeInfo>(
-    py: Python<'_>,
-    cell: &'static PyOnceLock<Py<PyAny>>,
-    name: &str,
-) -> PyResult<Py<PyAny>> {
-    cell.get_or_try_init(py, || {
-        Ok::<_, PyErr>(py.get_type::<T>().getattr(name)?.unbind())
-    })
-    .map(|member| member.clone_ref(py))
+fn protocol_error(py: Python<'_>, error: core::ProtocolError) -> PyErr {
+    match error {
+        core::ProtocolError::Local(error) => local_error(error),
+        core::ProtocolError::Remote(error) => remote_error(py, error),
+    }
 }
 
 pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
-    module.add_class::<PyRole>()?;
-    module.add_class::<PyState>()?;
-    module.add_class::<PyReceiveStatus>()?;
+    let py = module.py();
+    module.add(ROLE.name, &ROLE.get(py)?.0)?;
+    module.add(STATE.name, &STATE.get(py)?.0)?;
+    module.add(RECEIVE_STATUS.name, &RECEIVE_STATUS.get(py)?.0)?;
+    module.add(ERROR_KIND.name, &ERROR_KIND.get(py)?.0)?;
+    // The two waits under their own names, for `case h11r.NEED_DATA:`.
+    module.add("NEED_DATA", RECEIVE_STATUS.member(py, Wait::NeedData)?)?;
+    module.add(
+        "NEED_RESPONSE",
+        RECEIVE_STATUS.member(py, Wait::NeedResponse)?,
+    )?;
     module.add_class::<PyHeaders>()?;
     module.add_class::<PyRequest>()?;
     module.add_class::<PyInformationalResponse>()?;
@@ -183,6 +185,7 @@ pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<PyData>()?;
     module.add_class::<PyEndOfMessage>()?;
     module.add_class::<PyConnectionClosed>()?;
+    module.add_class::<PyProtocolSwitched>()?;
     module.add_class::<PyConnection>()?;
     module.add("ProtocolError", module.py().get_type::<ProtocolError>())?;
     module.add(
@@ -190,7 +193,8 @@ pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
         module.py().get_type::<LocalProtocolError>(),
     )?;
     let remote = module.py().get_type::<RemoteProtocolError>();
-    // Instances raised by the connection set their own value.
+    // Instances raised by the connection set their own values.
+    remote.setattr("kind", module.py().None())?;
     remote.setattr("suggested_status_code", module.py().None())?;
     module.add("RemoteProtocolError", remote)?;
     Ok(())

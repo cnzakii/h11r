@@ -95,7 +95,7 @@ print(client.keep_alive)
 ```text
 Request(method=b'GET', target=b'/hello', headers=Headers([(b'Host', b'example.test')]), http_version=b'1.1')
 EndOfMessage(trailers=Headers([]))
-Response(status_code=200, reason=b'', headers=Headers([(b'Content-Type', b'text/plain'), (b'Content-Length', b'7')]), http_version=b'1.1')
+Response(status_code=200, reason=b'OK', headers=Headers([(b'Content-Type', b'text/plain'), (b'Content-Length', b'7')]), http_version=b'1.1')
 Data(data=b'Hello!\n', chunk_start=False, chunk_end=False)
 True
 ```

@@ -1,28 +1,8 @@
-//! Receive buffering, framing state, and field-section scheduling.
+//! Receive buffering.
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum Framing {
-    Fixed(usize),
-    Chunked,
-    CloseDelimited,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum Chunk {
-    Size { scanned: usize },
-    Data { remaining: usize, first: bool },
-    DataEnd,
-    Trailers,
-}
-
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(crate) enum Reader {
-    #[default]
-    Head,
-    Fixed(usize),
-    Chunked(Chunk),
-    CloseDelimited,
-}
+/// Capacity a drained buffer keeps, so reads of any usual size reuse one
+/// allocation instead of allocating and freeing one each.
+const RETAINED_BYTES: usize = 1 << 20;
 
 #[derive(Debug, Default)]
 pub(crate) struct Buffer {
@@ -48,6 +28,24 @@ impl Buffer {
             self.start = 0;
         }
     }
+    /// Empties a fully read buffer and drops an allocation larger than both
+    /// `head_limit` and [`RETAINED_BYTES`], so one large read does not pin
+    /// its memory for the life of the connection.
+    pub(crate) fn release_if_empty(&mut self, head_limit: usize) {
+        // Only a buffer drained since its last release has work to do.
+        if self.start != 0 && self.start == self.bytes.len() {
+            self.start = 0;
+            if self.bytes.capacity() > head_limit.max(RETAINED_BYTES) {
+                self.bytes = Vec::new();
+            } else {
+                self.bytes.clear();
+            }
+        }
+    }
+    #[cfg(test)]
+    pub(crate) fn capacity(&self) -> usize {
+        self.bytes.capacity()
+    }
     pub(crate) fn consume(&mut self, count: usize) {
         self.start += count;
     }
@@ -58,71 +56,51 @@ impl Buffer {
     }
 }
 
-/// Schedules `httparse` runs over an incomplete field section.
-///
-/// `httparse` remains the sole syntax authority. A section is parsed once its
-/// terminating empty line arrives, and its incomplete prefix is re-parsed each
-/// time the buffer doubles. Invalid bytes are therefore rejected soon after
-/// they arrive, at amortized linear cost under any transport segmentation.
-#[derive(Clone, Debug, Default)]
-pub(crate) struct SectionProgress {
-    at: usize,
-    line_start: usize,
-    started: bool,
-    parsed: usize,
-}
-
-impl SectionProgress {
-    /// Whether the buffered section prefix should be parsed now.
-    pub(crate) fn due(&mut self, data: &[u8], skip_leading_empty: bool) -> bool {
-        // The cheap size check first: when it holds, the parser scans the
-        // bytes anyway, and the line scan resumes from where it stopped.
-        let due = data.len() >= self.parsed.saturating_mul(2)
-            || self.poll(data, skip_leading_empty).is_some();
-        if due {
-            self.parsed = data.len();
-        }
-        due
-    }
-
-    pub(crate) fn poll(&mut self, data: &[u8], skip_leading_empty: bool) -> Option<usize> {
-        while self.at < data.len() {
-            self.at += 1;
-            if data[self.at - 1] == b'\n' {
-                let line = &data[self.line_start..self.at - 1];
-                let empty = line.is_empty() || line == b"\r";
-                self.line_start = self.at;
-                if empty {
-                    if self.started || !skip_leading_empty {
-                        return Some(self.at);
-                    }
-                } else {
-                    self.started = true;
-                }
-            }
-        }
-        None
-    }
-}
-
-/// Whether `data` holds only complete empty lines, CRLF or bare LF, which the
-/// head parser skips before a start line.
+/// Whether `data` holds only complete empty lines, which the head parser
+/// skips before a start line.
 pub(crate) fn only_empty_lines(data: &[u8]) -> bool {
     data.split_inclusive(|byte| *byte == b'\n')
-        .all(|line| line == b"\n" || line == b"\r\n")
+        .all(is_empty_line)
 }
 
-pub(crate) fn reader(framing: Framing) -> Reader {
-    match framing {
-        Framing::Fixed(size) => Reader::Fixed(size),
-        Framing::Chunked => Reader::Chunked(Chunk::Size { scanned: 0 }),
-        Framing::CloseDelimited => Reader::CloseDelimited,
-    }
+/// Whether `line`, up to and including its LF, is empty: CRLF or bare LF.
+pub(crate) fn is_empty_line(line: &[u8]) -> bool {
+    matches!(line, b"\n" | b"\r\n")
 }
 
 #[cfg(test)]
 mod tests {
-    use super::Buffer;
+    use super::{Buffer, RETAINED_BYTES};
+
+    fn read_through(buffer: &mut Buffer, data: &[u8]) {
+        buffer.extend(data);
+        buffer.consume(data.len());
+        buffer.release_if_empty(64 * 1024);
+    }
+
+    #[test]
+    fn reads_larger_than_the_head_limit_reuse_one_allocation() {
+        let read = vec![b'a'; 128 * 1024];
+        let mut buffer = Buffer::default();
+        read_through(&mut buffer, &read);
+        let allocation = buffer.bytes.as_ptr();
+
+        for _ in 0..8 {
+            read_through(&mut buffer, &read);
+        }
+
+        assert_eq!(buffer.bytes.as_ptr(), allocation);
+        assert!(buffer.capacity() >= read.len());
+    }
+
+    #[test]
+    fn a_drained_read_above_the_retained_size_releases_its_allocation() {
+        let mut buffer = Buffer::default();
+
+        read_through(&mut buffer, &vec![b'a'; RETAINED_BYTES + 1]);
+
+        assert_eq!(buffer.capacity(), 0);
+    }
 
     #[test]
     fn buffer_compaction_never_moves_more_live_bytes_than_it_discards() {

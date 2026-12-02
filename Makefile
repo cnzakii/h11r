@@ -22,11 +22,14 @@ test-python:
 
 # A deterministic pull-request-sized budget; see fuzz/README.md. The explicit
 # target stops a prebuilt musl cargo-fuzz from defaulting to its own triple,
-# which the address sanitizer cannot build.
+# which the address sanitizer cannot build. The fixed seed, the checked-in
+# seeds and the dictionary make a failure reproducible; the first corpus
+# directory is the untracked one that receives new inputs.
 fuzz:
 	host="$$(rustc +nightly -vV | sed -n 's/^host: //p')"; \
 	for target in h11r_receive h11r_fragmentation h11r_send h11r_exchange; do \
-		cargo +nightly fuzz run --target "$$host" "$$target" -- -runs=100000 -max_len=4096 || exit 1; \
+		mkdir -p "fuzz/corpus/$$target"; \
+		cargo +nightly fuzz run --target "$$host" "$$target" "fuzz/corpus/$$target" "fuzz/seeds/$$target" -- -seed=1 -runs=100000 -max_len=4096 -dict=fuzz/h11r.dict || exit 1; \
 	done
 
 # Builds English into site/ and each translation into site/<lang>/. The API

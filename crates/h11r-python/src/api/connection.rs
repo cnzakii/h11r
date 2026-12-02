@@ -3,7 +3,6 @@
 use super::*;
 use h11r as core;
 use pyo3::exceptions::PyValueError;
-use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyAny, PyBytes};
 use std::collections::VecDeque;
 
@@ -11,32 +10,39 @@ use std::collections::VecDeque;
 #[derive(Debug)]
 pub(super) struct PyConnection(
     core::Connection,
-    /// Received `bytes` that lie wholly within body payload, held instead of
-    /// copied and returned as `Data` before anything buffered after them.
+    // Received `bytes` that lie wholly within body payload, held instead of
+    // copied and returned as `Data` before anything buffered after them.
     VecDeque<Py<PyBytes>>,
 );
 
 #[pymethods]
 impl PyConnection {
     #[new]
-    #[pyo3(signature = (role, *, max_head_bytes = 65536, max_header_count = 100, lenient = false))]
+    #[pyo3(signature = (
+        role,
+        *,
+        max_head_bytes = 65536,
+        max_header_count = 100,
+        lenient = false,
+        transfer_encoding_overrides_content_length = false,
+    ))]
     fn new(
-        role: PyRole,
+        role: &Bound<'_, PyAny>,
         max_head_bytes: usize,
         max_header_count: usize,
         lenient: bool,
+        transfer_encoding_overrides_content_length: bool,
     ) -> PyResult<Self> {
         let limits = core::Limits::new(max_head_bytes, max_header_count)
             .map_err(|error| PyValueError::new_err(error.to_string()))?;
-        let connection = core::Connection::new(role.into(), limits);
-        Ok(Self(
-            if lenient {
-                connection.lenient()
-            } else {
-                connection
-            },
-            VecDeque::new(),
-        ))
+        let mut connection = core::Connection::new(super::role(role)?, limits);
+        if lenient {
+            connection = connection.lenient();
+        }
+        if transfer_encoding_overrides_content_length {
+            connection = connection.transfer_encoding_overrides_content_length();
+        }
+        Ok(Self(connection, VecDeque::new()))
     }
 
     fn receive_data(&mut self, data: &Bound<'_, PyAny>) -> PyResult<()> {
@@ -59,16 +65,10 @@ impl PyConnection {
         match self
             .0
             .next_event()
-            .map_err(|error| remote_error(py, error))?
+            .map_err(|error| protocol_error(py, error))?
         {
-            core::NextEvent::NeedData => {
-                static NEED_DATA: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
-                cached_member::<PyReceiveStatus>(py, &NEED_DATA, "NEED_DATA")
-            }
-            core::NextEvent::Paused => {
-                static PAUSED: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
-                cached_member::<PyReceiveStatus>(py, &PAUSED, "PAUSED")
-            }
+            core::NextEvent::NeedData => RECEIVE_STATUS.member(py, Wait::NeedData),
+            core::NextEvent::NeedResponse => RECEIVE_STATUS.member(py, Wait::NeedResponse),
             core::NextEvent::Event(event) => event_to_py(py, event),
         }
     }
@@ -82,14 +82,8 @@ impl PyConnection {
         headers: &Bound<'_, PyAny>,
         http_version: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Py<PyBytes>> {
-        let request = core::Request {
-            method: extract_method(method)?,
-            target: text_or_buffer(target)?,
-            headers: extract_headers(Some(headers))?,
-            http_version: extract_version(http_version)?,
-        };
         self.0
-            .send_request(request)
+            .send_request(extract_request(method, target, headers, http_version)?)
             .map(|bytes| PyBytes::new(py, &bytes).unbind())
             .map_err(local_error)
     }
@@ -103,12 +97,7 @@ impl PyConnection {
         reason: Option<&Bound<'_, PyAny>>,
         http_version: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Py<PyBytes>> {
-        let response = core::InformationalResponse {
-            status: status(status_code)?,
-            reason: optional_bytes(reason)?,
-            headers: extract_headers(headers)?,
-            http_version: extract_version(http_version)?,
-        };
+        let response = extract_response(status_code, headers, reason, http_version)?;
         self.0
             .send_informational_response(response)
             .map(|bytes| PyBytes::new(py, &bytes).unbind())
@@ -124,12 +113,7 @@ impl PyConnection {
         reason: Option<&Bound<'_, PyAny>>,
         http_version: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Py<PyBytes>> {
-        let response = core::Response {
-            status: status(status_code)?,
-            reason: optional_bytes(reason)?,
-            headers: extract_headers(headers)?,
-            http_version: extract_version(http_version)?,
-        };
+        let response = extract_response(status_code, headers, reason, http_version)?;
         self.0
             .send_response(response)
             .map(|bytes| PyBytes::new(py, &bytes).unbind())
@@ -167,21 +151,17 @@ impl PyConnection {
             .map_err(local_error)
     }
 
-    fn start_next_cycle(&mut self) -> PyResult<()> {
-        self.0.start_next_cycle().map_err(local_error)
-    }
-
     fn close(&mut self) -> PyResult<()> {
         self.0.close().map_err(local_error)
     }
 
     #[getter]
-    fn local_state(&self) -> PyState {
-        self.0.local_state().into()
+    fn local_state(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        STATE.member(py, self.0.local_state())
     }
     #[getter]
-    fn peer_state(&self) -> PyState {
-        self.0.peer_state().into()
+    fn peer_state(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        STATE.member(py, self.0.peer_state())
     }
     #[getter]
     fn peer_http_version<'py>(&self, py: Python<'py>) -> Option<Bound<'py, PyBytes>> {
@@ -198,12 +178,7 @@ impl PyConnection {
         self.0.client_is_waiting_for_100_continue()
     }
     #[getter]
-    fn trailing_data<'py>(&self, py: Python<'py>) -> (Bound<'py, PyBytes>, bool) {
-        let (data, eof) = self.0.trailing_data();
-        (PyBytes::new(py, data), eof)
-    }
-    #[getter]
     fn buffered_nbytes(&self) -> usize {
-        self.0.trailing_data().0.len() + self.0.held_body_len()
+        self.0.buffered_len() + self.0.held_body_len()
     }
 }

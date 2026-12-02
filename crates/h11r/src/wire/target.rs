@@ -1,26 +1,6 @@
-//! Request-target and Host authority validation.
+//! Request-target and Host authority grammar.
 
-use super::*;
-use crate::{LocalProtocolError, Request, Version};
 use std::net::Ipv6Addr;
-
-pub(crate) fn validate_request(
-    request: &Request,
-    fields: &Fields,
-) -> Result<(), LocalProtocolError> {
-    if !valid_request_target(request.method.as_bytes(), &request.target) {
-        return Err(local("invalid request target for the request method"));
-    }
-    validate_headers(&request.headers)?;
-    fields.check_send()?;
-    // RFC 9110 Section 7.2: a user agent generates Host in every version.
-    if !fields.valid_host(Version::Http11) {
-        return Err(local(
-            "request has a missing, duplicate, or invalid Host field",
-        ));
-    }
-    Ok(())
-}
 
 /// Checks the request-target form allowed for `method`.
 ///
@@ -109,11 +89,8 @@ fn valid_ip_literal(value: &[u8]) -> bool {
                 }))
 }
 
+/// `reg-name = *( unreserved / pct-encoded / sub-delims )`
 fn valid_reg_name(value: &[u8]) -> bool {
-    valid_percent_encoded(value, |byte| is_unreserved(byte) || is_sub_delim(byte))
-}
-
-fn valid_percent_encoded(value: &[u8], allowed: impl Fn(u8) -> bool) -> bool {
     let mut at = 0;
     while at < value.len() {
         if value[at] == b'%' {
@@ -124,7 +101,7 @@ fn valid_percent_encoded(value: &[u8], allowed: impl Fn(u8) -> bool) -> bool {
                 return false;
             }
             at += 3;
-        } else if allowed(value[at]) {
+        } else if is_unreserved(value[at]) || is_sub_delim(value[at]) {
             at += 1;
         } else {
             return false;

@@ -9,7 +9,7 @@ use pyo3::types::{PyAny, PyBool, PyBytes, PyIterator, PyList, PyString, PyTuple}
 #[pyclass(name = "Headers", module = "h11r", frozen, sequence)]
 pub(super) struct PyHeaders {
     fields: core::Headers,
-    /// The `(name, value)` pairs, built on first use.
+    // The `(name, value)` pairs, built on first use.
     items: PyOnceLock<Py<PyTuple>>,
 }
 
@@ -169,7 +169,8 @@ pub(super) fn extract_headers(value: Option<&Bound<'_, PyAny>>) -> PyResult<core
         return Ok(headers.get().fields.clone());
     }
     // Sized for typical fields so a request's headers rarely regrow.
-    let fields = value.len().unwrap_or(0);
+    // `__len__` is untrusted, so the hint is capped.
+    let fields = value.len().unwrap_or(0).min(128);
     let mut headers = core::Headers::with_capacity(fields, fields * 64);
     // A tuple is read in place, without a Python iterator. A plain loop
     // otherwise: `collect()` would ask the iterator for a length hint, which

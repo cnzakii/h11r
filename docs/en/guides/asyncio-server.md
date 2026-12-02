@@ -71,8 +71,14 @@ before it sends the body
 ([RFC 9110 §10.1.1](https://www.rfc-editor.org/rfc/rfc9110#section-10.1.1)).
 `client_is_waiting_for_100_continue` says when to send `100 Continue`.
 
-The body limit is the application's, not h11r's: the server counts the bytes
-of each `Data` event and stops once they pass `MAX_REQUEST_BODY`.
+The body limit is the application's, not h11r's. A request whose
+`content_length`, the length its `Content-Length` declares, is over
+`MAX_REQUEST_BODY` is refused before the server sends `100 Continue`, so the
+client does not send a body that will be rejected. Reading the length from
+`content_length` rather than parsing the field also covers a valid list such
+as `Content-Length: 5, 5`. For a chunked body, whose `content_length` is
+`None`, the server counts the bytes of each `Data` event and stops once they
+pass the limit.
 `ConnectionClosed` before any `Request` is a client that closed an idle
 connection, which ends the loop normally.
 
@@ -102,10 +108,10 @@ errors leave the connection usable.
 ```
 
 After each exchange, `keep_alive` says whether HTTP may continue on this
-connection. When it is false, close the transport; otherwise
-`start_next_cycle()` makes the next request visible, including one that
-arrived in the same read. [Reuse a connection](connection-reuse.md) explains
-both.
+connection. When it is false, close the transport; otherwise loop and read
+the next request, including one that arrived in the same read. The connection
+started its next cycle when the response ended.
+[Reuse a connection](connection-reuse.md) explains both.
 
 ## Push-style transports
 
@@ -120,6 +126,8 @@ so an adapter can check it after every `receive_data()`:
 - Resume on `NEED_DATA` even above the mark: a head, chunk-size line or
   trailer section that is not complete yet cannot be consumed. Set
   `max_head_bytes` to bound how large those can grow.
+- Keep reading paused on `NEED_RESPONSE`: more bytes cannot help until the
+  response has been sent.
 
 Body bytes leave the buffer as `Data` events take them, so the adapter needs
 no accounting of its own.
@@ -131,15 +139,17 @@ An adapter is complete when it:
 - creates one `Connection` per transport connection;
 - drains buffered events before reading again;
 - passes `b""` to `receive_data()` at end of file;
-- handles every event and receive status its role can see;
+- handles every event and wait its role can see;
 - writes every send result, in order;
 - applies its own body, timeout and concurrency limits;
-- closes the transport when `keep_alive` is false after an exchange, and
-  otherwise calls `start_next_cycle()`;
-- hands `trailing_data` to the next protocol after a protocol switch;
+- closes the transport when `keep_alive` is false after an exchange;
+- stops polling after `ConnectionClosed`, `ProtocolSwitched` or a
+  `RemoteProtocolError`;
+- hands `ProtocolSwitched.trailing_data` to the next protocol after a
+  protocol switch;
 - catches `RemoteProtocolError` apart from `LocalProtocolError`.
 
 ## Next steps
 
-- [Handle events](events.md) lists every event and receive status.
+- [Handle events](events.md) lists every event and wait.
 - [Reuse a connection](connection-reuse.md) covers keep-alive and pipelining.

@@ -29,16 +29,18 @@ server is now handling /two
 both pipelined responses were sent in request order
 ```
 
-## 开始下一个周期 {#start-the-next-cycle}
+## 下一个周期自动开始 {#the-next-cycle-starts-by-itself}
 
 每次交换之后，检查 `keep_alive`：
 
 - 为假时，关闭传输层；
-- 否则调用 `start_next_cycle()`，让两端回到 `State.IDLE`，等待下一个请求。
+- 否则继续即可：客户端发送下一个请求，服务器调用 `next_event()` 读取下一个请求。
 
-以下情况会让 `keep_alive` 变为假：任一条消息带有 `Connection: close`，HTTP/1.0 消息缺少 `Connection: keep-alive`，响应主体以关闭连接结束，客户端收到文件结束（EOF），发生协议错误，或者连接切换到了另一个协议。这些都遵循 [RFC 9112 第 9.3 节](https://www.rfc-editor.org/rfc/rfc9112#section-9.3)的长连接（keep-alive）规则。
+不需要做任何重置。`keep_alive` 为真时，完成这次交换的那次调用会开始下一个周期：如果你的消息后结束，就是 `end_of_message()`；如果对端的消息后结束，就是返回对端 `EndOfMessage` 的那次 `next_event()`。这次调用返回时，`local_state` 和 `peer_state` 都已回到 `State.IDLE`。
 
-当前周期的请求或响应尚未完成时，`start_next_cycle()` 会抛出 `LocalProtocolError`。
+以下情况会让 `keep_alive` 变为假：任一条消息带有 `Connection: close`，HTTP/1.0 消息缺少 `Connection: keep-alive`，响应主体以关闭连接结束，客户端收到文件结束（EOF），发生协议错误，或者连接切换到了另一个协议。这些都遵循 [RFC 9112 第 9.3 节](https://www.rfc-editor.org/rfc/rfc9112#section-9.3)的长连接（keep-alive）规则。一旦为假，它就不会再变回真。
+
+`local_state` 和 `peer_state` 显示两端各自所处的阶段，适合用在日志和测试里。驱动一条连接并不需要它们：事件、两种等待和 `keep_alive` 就够了。
 
 ## 按顺序应答流水线请求 {#answer-pipelined-requests-in-order}
 
@@ -48,29 +50,29 @@ both pipelined responses were sent in request order
 --8<-- "examples/python/pipelining.py:pipeline"
 ```
 
-第二个请求已经在 h11r 的缓冲区里，但 `next_event()` 不会返回它，而是一直返回 `PAUSED`，直到第一个响应完成：
+第二个请求已经在 h11r 的缓冲区里，但 `next_event()` 不会返回它，而是一直返回 `NEED_RESPONSE`，直到第一个响应完成：
 
 ```python
---8<-- "examples/python/pipelining.py:paused"
+--8<-- "examples/python/pipelining.py:need_response"
 ```
 
-服务器通过 `start_next_cycle()` 表明第一个响应已经完成，此后第二个请求才变得可见：
+第一个响应的 `end_of_message()` 完成了第一次交换，此后 `next_event()` 才返回第二个请求：
 
 ```python
---8<-- "examples/python/pipelining.py:next_cycle"
+--8<-- "examples/python/pipelining.py:second"
 ```
 
-因此，只要服务器一次处理一个请求，并在调用 `start_next_cycle()` 之前完成每个响应，就不可能打乱响应的顺序。
+因此，只要服务器一次处理一个请求，就不可能打乱响应的顺序。
 
 ## 客户端不使用流水线 {#clients-do-not-pipeline}
 
-客户端连接会等每个响应到达后才发送下一个请求。完整响应之后到达的字节不属于任何请求：客户端连接一旦收到这样的字节，`start_next_cycle()` 就会抛出 `LocalProtocolError`，`keep_alive` 也会变为假。
+客户端连接会等每个响应到达后才发送下一个请求。完整响应之后到达的字节不是对任何请求的应答，客户端也就无法再判断消息从哪里开始（[RFC 9112 第 9.2 节](https://www.rfc-editor.org/rfc/rfc9112#section-9.2)）。客户端连接一收到这样的字节，`keep_alive` 就变为假，下一次 `next_event()` 会抛出 `RemoteProtocolError`。在它们之前的那个响应已经完整交付。只有空行（CRLF）时，这些空行会被丢弃。
 
 ## 在请求主体到齐之前响应 {#respond-before-the-request-body-has-arrived}
 
 服务器可以在读完整个请求主体之前就发送响应，例如提前拒绝一次上传。此后它必须读完主体的其余部分，或者在响应之后关闭连接（[RFC 9112 第 9.3 节](https://www.rfc-editor.org/rfc/rfc9112#section-9.3)）：
 
-- 要复用连接，就继续读取，直到 `EndOfMessage`；主体读完之前，`start_next_cycle()` 不会成功。
+- 要复用连接，就继续读取，直到 `EndOfMessage`；主体读完之后，下一个周期才会开始。
 - 要关闭连接，就在响应中带上 `Connection: close`，并在响应之后关闭传输层。
 
 只有当主体的其余部分不可能再到达时，h11r 才会自行加上 `Connection: close`：客户端已经关闭，或者它正在等待 `100 Continue` 而服务器始终没有发送。

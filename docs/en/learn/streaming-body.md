@@ -73,7 +73,8 @@ announces which fields will follow
 ```
 
 This helper does no I/O. It returns the events the received bytes already
-complete and stops at `NEED_DATA`, leaving the next read to the caller.
+complete and stops at a wait such as `NEED_DATA`, leaving the next read to
+the caller.
 
 ## Process each piece as it arrives
 
@@ -99,7 +100,7 @@ events.
 A `204` response has no body
 ([RFC 9110 §15.3.5](https://www.rfc-editor.org/rfc/rfc9110#section-15.3.5)),
 so the server sends only the head and the end. Once both messages are
-complete, both sides can start the next cycle.
+complete, both sides have started the next cycle.
 
 ## Recap
 
@@ -113,4 +114,4 @@ complete, both sides can start the next cycle.
 
 - [Serve with asyncio](../guides/asyncio-server.md) runs a server on asyncio
   streams.
-- [Handle events](../guides/events.md) lists every event and receive status.
+- [Handle events](../guides/events.md) lists every event and wait.

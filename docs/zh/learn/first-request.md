@@ -83,7 +83,7 @@ client received 200 with b'Hello from h11r!\n'
 --8<-- "examples/python/first_client.py:response"
 ```
 
-`receive_data()` 接收从对端到达的字节。状态行、标头字段和空行构成响应的消息头；`Content-Length: 17` 表示主体就是接下来的 17 个字节（[RFC 9112 第 6.3 节](https://www.rfc-editor.org/rfc/rfc9112#section-6.3)）。
+这里的响应是一段固定的字节串，由一个迭代器按需交出，代替套接字。状态行、标头字段和空行构成响应的消息头；`Content-Length: 17` 表示主体就是接下来的 17 个字节（[RFC 9112 第 6.3 节](https://www.rfc-editor.org/rfc/rfc9112#section-6.3)）。
 
 ## 读取事件 {#read-the-events}
 
@@ -93,11 +93,13 @@ client received 200 with b'Hello from h11r!\n'
 
 `next_event()` 每次返回一个事件，说明收到的字节意味着什么：`Response` 对应消息头，`Data` 对应主体的一段，`EndOfMessage` 表示响应已经完整。主体可能分成任意多个 `Data` 事件送达，所以程序一直收集，直到 `EndOfMessage`。事件支持按字段 `match`。
 
+`h11r.NEED_DATA` 表示 h11r 手里没有完整的事件，这时程序才去读取传输层，并把读到的内容交给 `receive_data()`。客户端只在这一处读取。读到空值表示文件结束（EOF），此后 h11r 报告 `ConnectionClosed`；如果响应被截断，则报告错误。
+
 ## 回顾 {#recap}
 
 - 每一端一个 `Connection`，按其 `Role` 创建。
 - `send_request()` 和 `end_of_message()` 返回待写出的字节。
-- 读到的字节交给 `receive_data()`，它们的含义由 `next_event()` 告诉你。
+- 读到的字节交给 `receive_data()`，它们的含义由 `next_event()` 告诉你。只在 `NEED_DATA` 时再读取。
 
 ## 下一步 {#next-steps}
 

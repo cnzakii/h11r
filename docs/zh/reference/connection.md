@@ -18,7 +18,6 @@ description: HTTP/1.1 连接对象及其角色和状态。
         - send_data
         - send_data_parts
         - end_of_message
-        - start_next_cycle
         - close
 
 ## 角色与状态 {#roles-and-states}

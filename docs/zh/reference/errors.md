@@ -18,3 +18,5 @@ description: h11r 抛出的异常及其含义。
 ::: h11r.RemoteProtocolError
     options:
       members: false
+
+::: h11r.ErrorKind

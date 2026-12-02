@@ -52,7 +52,7 @@ client received WebSocket text: 'welcome'
 --8<-- "examples/python/websocket_upgrade.py:boundary"
 ```
 
-请求用 `Connection: Upgrade` 和一个 `Upgrade` 字段提出切换（[RFC 9110 第 7.8 节](https://www.rfc-editor.org/rfc/rfc9110#section-7.8)）。在它的 `EndOfMessage` 之后，服务器的 `next_event()` 返回 `PAUSED`：在服务器作答之前，h11r 无从知道接下来的字节是不是 HTTP。
+请求用 `Connection: Upgrade` 和一个 `Upgrade` 字段提出切换（[RFC 9110 第 7.8 节](https://www.rfc-editor.org/rfc/rfc9110#section-7.8)）。在它的 `EndOfMessage` 之后，服务器的 `next_event()` 返回 `NEED_RESPONSE`：在服务器作答之前，h11r 无从知道接下来的字节是不是 HTTP。
 
 ## 接受切换 {#accept-the-switch}
 
@@ -62,17 +62,21 @@ client received WebSocket text: 'welcome'
 
 `101 Switching Protocols` 响应表示接受切换（[RFC 9110 第 15.2.2 节](https://www.rfc-editor.org/rfc/rfc9110#section-15.2.2)）。这条连接上的 HTTP 随该响应消息头末尾的空行一同结束。要拒绝切换，就改为发送一个最终响应，连接仍然是 HTTP。
 
+服务器下一次调用 `next_event()` 会得到 `ProtocolSwitched`，这是它的最后一个事件。其中的 `trailing_data` 是客户端在请求之后发来的字节，这里还没有。
+
 ## 把字节交出去 {#hand-the-bytes-on}
 
 ```python
 --8<-- "examples/python/websocket_upgrade.py:handoff"
 ```
 
-第一个 WebSocket 帧与 `101` 响应在同一次读取中到达。`trailing_data` 返回这些字节，以及传输层是否已到文件结束（EOF）；在再次读取传输层之前，先把它们交给下一个协议。从这里开始，每个字节都交给 wsproto，而不是 h11r。
+客户端先收到作为 `InformationalResponse` 的 `101`，然后是 `ProtocolSwitched`。第一个 WebSocket 帧与 `101` 响应在同一次读取中到达：`ProtocolSwitched.trailing_data` 就是这些字节，`eof` 表示传输层是否已到文件结束（EOF）。在再次读取传输层之前，先把它们交给下一个协议。从这里开始，每个字节都交给 wsproto，而不是 h11r：`ProtocolSwitched` 之后，`next_event()` 和 `receive_data()` 会抛出 `LocalProtocolError`。
 
-CONNECT 成功的情况与此相同：收到 `2xx` 响应之后，连接就成了隧道（[RFC 9110 第 9.3.6 节](https://www.rfc-editor.org/rfc/rfc9110#section-9.3.6)），`trailing_data` 中是隧道里最先到达的字节。
+CONNECT 成功的情况与此相同：收到 `2xx` 响应之后，连接就成了隧道（[RFC 9110 第 9.3.6 节](https://www.rfc-editor.org/rfc/rfc9110#section-9.3.6)）。客户端先收到 `Response`，然后是 `ProtocolSwitched`，其中的 `trailing_data` 是隧道里最先到达的字节。两者之间没有 `EndOfMessage`，两端都是如此，因为隧道取代了响应主体。
+
+带主体的请求在请求结束处切换。服务器即使在读完主体之前就发送了 `101`，也会先以 `Data` 收到其余部分，然后是 `EndOfMessage`，最后才是 `ProtocolSwitched`。
 
 ## 下一步 {#next-steps}
 
-- `trailing_data` 的说明见 [`Connection` 参考](../reference/connection.md)。
-- `PAUSED` 出现的场合见[处理事件](../guides/events.md)。
+- `ProtocolSwitched` 的说明见[事件参考](../reference/events.md)。
+- `NEED_RESPONSE` 出现的场合见[处理事件](../guides/events.md)。

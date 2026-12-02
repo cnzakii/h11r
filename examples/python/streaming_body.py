@@ -50,10 +50,9 @@ def available_events(connection: h11r.Connection) -> Iterator[object]:
     """Yield buffered events without performing transport I/O."""
     while True:
         event = connection.next_event()
-        if event is h11r.ReceiveStatus.NEED_DATA:
+        if isinstance(event, h11r.ReceiveStatus):
+            # A wait, not an event: nothing more can be delivered right now.
             return
-        if event is h11r.ReceiveStatus.PAUSED:
-            raise RuntimeError("HTTP parsing paused before the upload completed")
         yield event
     # --8<-- [end:available_events]
 
@@ -76,47 +75,47 @@ def main() -> None:
         server.receive_data(wire_bytes)
 
         for event in available_events(server):
-            if isinstance(event, h11r.Request):
-                print(f"server started streaming {event.target.decode()}")
-            elif isinstance(event, h11r.Data):
-                server_checksum.update(event.data)
-                received_bytes += len(event.data)
-                print(f"server processed {len(event.data)} body bytes")
-            elif isinstance(event, h11r.EndOfMessage):
-                expected = event.trailers.get_all("Example-Checksum")
-                actual = server_checksum.hexdigest().encode("ascii")
-                if expected != (actual,):
-                    raise ValueError("upload checksum did not match its trailer")
-                upload_complete = True
-                print("server validated Example-Checksum at EndOfMessage")
-            elif isinstance(event, h11r.ConnectionClosed):
-                raise ConnectionError("client closed before finishing the upload")
-            else:
-                raise RuntimeError(f"unexpected upload event: {event!r}")
+            match event:
+                case h11r.Request(target=target):
+                    print(f"server started streaming {target.decode()}")
+                case h11r.Data(data):
+                    server_checksum.update(data)
+                    received_bytes += len(data)
+                    print(f"server processed {len(data)} body bytes")
+                case h11r.EndOfMessage(trailers):
+                    expected = trailers.get_all("Example-Checksum")
+                    actual = server_checksum.hexdigest().encode("ascii")
+                    if expected != (actual,):
+                        raise ValueError("upload checksum did not match its trailer")
+                    upload_complete = True
+                    print("server validated Example-Checksum at EndOfMessage")
+                case h11r.ConnectionClosed():
+                    raise ConnectionError("client closed before finishing the upload")
+                case other:
+                    raise RuntimeError(f"unexpected upload event: {other!r}")
     # --8<-- [end:server]
 
     if not upload_complete:
         raise RuntimeError("upload ended without EndOfMessage")
 
     # --8<-- [start:response]
-    # Send a complete response so both state machines can be reused. A 204
-    # response has no message body, so only the head and boundary are emitted.
-    response_wire = server.send_response(204, reason="No Content")
+    # Send a complete response so the connection can carry another exchange.
+    # A 204 response has no message body, so only the head and boundary are
+    # emitted.
+    response_wire = server.send_response(204)
     response_wire += server.end_of_message()
     client.receive_data(response_wire)
 
     for event in available_events(client):
-        if isinstance(event, h11r.Response):
-            print(f"client received upload response {event.status_code}")
-        elif isinstance(event, h11r.EndOfMessage):
-            print(f"streamed {received_bytes} bytes without collecting the body")
-        elif isinstance(event, h11r.ConnectionClosed):
-            raise ConnectionError("server closed before finishing the response")
-        else:
-            raise RuntimeError(f"unexpected response event: {event!r}")
-
-    client.start_next_cycle()
-    server.start_next_cycle()
+        match event:
+            case h11r.Response(status_code):
+                print(f"client received upload response {status_code}")
+            case h11r.EndOfMessage():
+                print(f"streamed {received_bytes} bytes without collecting the body")
+            case h11r.ConnectionClosed():
+                raise ConnectionError("server closed before finishing the response")
+            case other:
+                raise RuntimeError(f"unexpected response event: {other!r}")
     # --8<-- [end:response]
 
 

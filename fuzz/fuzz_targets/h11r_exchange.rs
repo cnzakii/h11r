@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::{MAX_EVENTS, headers};
+use common::{MAX_EVENTS, assert_input_is_over, headers};
 use h11r::{
     Connection, Event, Headers, Limits, NextEvent, Response, Role, State, StatusCode, Version,
 };
@@ -40,15 +40,15 @@ fn respond(server: &mut Connection, choice: u8) {
         // A complete one-byte body framed by Content-Length.
         fields.push("Content-Length", "1");
     }
-    let response = Response {
-        status: StatusCode::from_u16(status).unwrap(),
-        reason: b"R".to_vec(),
-        headers: fields,
-        http_version: if choice & 0x10 == 0 {
+    let response = {
+        let mut head = Response::new(StatusCode::from_u16(status).unwrap(), fields);
+        head.reason = b"R".to_vec();
+        head.http_version = if choice & 0x10 == 0 {
             Version::Http11
         } else {
             Version::Http10
-        },
+        };
+        head
     };
     let Ok(head) = server.send_response(response) else {
         return;
@@ -79,10 +79,19 @@ fuzz_target!(|input: &[u8]| {
     server.receive_data(wire).unwrap();
     // Without EOF the client never closes, so only the server's choices and
     // the request can end keep-alive.
+    let mut reusable = true;
     for _ in 0..MAX_EVENTS {
-        let responding = matches!(server.local_state(), State::Idle | State::SendResponse);
+        assert!(
+            reusable || !server.keep_alive(),
+            "keep_alive became true again"
+        );
+        reusable = server.keep_alive();
+        let idle = server.local_state() == State::Idle;
+        let responding = idle || server.local_state() == State::SendResponse;
         match server.next_event() {
-            Err(_) | Ok(NextEvent::Event(Event::ConnectionClosed)) => return,
+            Err(_) | Ok(NextEvent::Event(Event::ConnectionClosed | Event::ProtocolSwitched(_))) => {
+                return assert_input_is_over(&mut server);
+            }
             Ok(NextEvent::Event(Event::Request(_))) if responding => {
                 // Answer some requests before reading their content.
                 let choice = next_choice();
@@ -94,14 +103,18 @@ fuzz_target!(|input: &[u8]| {
                 respond(&mut server, next_choice());
             }
             Ok(NextEvent::Event(_)) => {}
-            Ok(NextEvent::NeedData | NextEvent::Paused) => {
-                if server.local_state() == State::Idle && control & 0x40 != 0 {
-                    // A response before any request, such as a 408 timeout.
-                    respond(&mut server, next_choice());
-                } else if server.start_next_cycle().is_err() {
-                    return;
-                }
+            // A response before any request, such as a 408 timeout.
+            Ok(NextEvent::NeedData) if idle && control & 0x40 != 0 => {
+                respond(&mut server, next_choice());
             }
+            // Every byte was received up front, so nothing more arrives.
+            Ok(NextEvent::NeedData) => return,
+            Ok(NextEvent::NeedResponse) => match server.local_state() {
+                // The response chosen at the end of the request was rejected.
+                State::SendResponse => respond(&mut server, next_choice()),
+                State::SendBody => return,
+                state => panic!("NeedResponse without a response to finish: {state:?}"),
+            },
         }
     }
 });

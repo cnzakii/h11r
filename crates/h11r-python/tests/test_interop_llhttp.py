@@ -127,7 +127,6 @@ def parse_h11r(wire: bytes, *, response: bool, bytewise: bool = False) -> Parse:
                         connection.end_of_message()
                     if not connection.keep_alive:
                         return tuple(messages), True
-                    connection.start_next_cycle()
                 else:
                     break
     except h11r.RemoteProtocolError:
@@ -272,6 +271,9 @@ RESPONSES = {
     "missing-reason": (b"HTTP/1.1 200\r\nContent-Length: 0\r\n\r\n", 1),
     "obs-text-reason": (b"HTTP/1.1 200 OK\xff\r\nContent-Length: 0\r\n\r\n", 1),
     "http-1.0": (b"HTTP/1.0 200 OK\r\nContent-Length: 0\r\n\r\n", 1),
+    # RFC 9110 Section 15: a client processes a status above 599 as a 5xx.
+    "status-above-599": (b"HTTP/1.1 600 X\r\nContent-Length: 0\r\n\r\n", 1),
+    "status-999": (b"HTTP/1.1 999 X\r\nContent-Length: 0\r\n\r\n", 1),
     "four-digit-status": (b"HTTP/1.1 2000 OK\r\nContent-Length: 0\r\n\r\n", None),
     "content-length-with-chunked": (
         b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n"
@@ -436,12 +438,6 @@ DIFFERENCES = {
         False,
         "RFC 9110 Section 15: valid status codes are 100 through 599",
     ),
-    "status-above-599": (
-        b"HTTP/1.1 600 X\r\nContent-Length: 0\r\n\r\n",
-        True,
-        False,
-        "RFC 9110 Section 15, as above",
-    ),
     "control-in-reason": (
         b"HTTP/1.1 200 O\x01K\r\nContent-Length: 0\r\n\r\n",
         True,
@@ -486,8 +482,8 @@ def test_only_h11r_strips_trailing_whitespace_from_field_values() -> None:
 
 def test_neither_reads_a_request_after_connection_close() -> None:
     # RFC 9112 Section 9.6: a server MUST NOT process requests received after
-    # one with "close". llhttp reports the extra bytes as an error; h11r leaves
-    # them unread.
+    # one with "close". llhttp reports the extra bytes as an error; h11r
+    # discards them.
     first = b"GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n"
     wire = first + b"GET /2 HTTP/1.1\r\nHost: a\r\n\r\n"
 
@@ -528,9 +524,10 @@ def test_both_hand_off_the_same_bytes_after_a_protocol_switch(
     else:
         server.send_response(status, headers)
 
-    assert events[2] is h11r.ReceiveStatus.PAUSED
-    assert server.trailing_data == (wire[upgrade.value.args[0] :], False)
-    assert server.trailing_data[0] == b"\x00tunnel"
+    assert events[2] is h11r.NEED_RESPONSE
+    switched = server.next_event()
+    assert switched == h11r.ProtocolSwitched(wire[upgrade.value.args[0] :])
+    assert switched.trailing_data == b"\x00tunnel"
 
 
 def test_both_hand_off_the_same_bytes_after_a_101_response() -> None:
@@ -550,5 +547,4 @@ def test_both_hand_off_the_same_bytes_after_a_101_response() -> None:
     events = [client.next_event() for _ in range(2)]
 
     assert isinstance(events[0], h11r.InformationalResponse)
-    assert events[1] is h11r.ReceiveStatus.PAUSED
-    assert client.trailing_data == (wire[upgrade.value.args[0] :], False)
+    assert events[1] == h11r.ProtocolSwitched(wire[upgrade.value.args[0] :])

@@ -21,3 +21,5 @@ explains what each leaves usable.
 ::: h11r.RemoteProtocolError
     options:
       members: false
+
+::: h11r.ErrorKind

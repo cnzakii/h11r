@@ -20,7 +20,6 @@ server role. Its attributes are listed in its description; see
         - send_data
         - send_data_parts
         - end_of_message
-        - start_next_cycle
         - close
 
 ## Roles and states

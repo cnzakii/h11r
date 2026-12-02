@@ -22,15 +22,17 @@ def main() -> None:
     # --8<-- [end:request]
 
     # --8<-- [start:response]
-    # A real client would read these bytes from its socket or async stream.
-    response_bytes = (
-        b"HTTP/1.1 200 OK\r\n"
-        b"Content-Type: text/plain; charset=utf-8\r\n"
-        b"Content-Length: 17\r\n"
-        b"\r\n"
-        b"Hello from h11r!\n"
+    # A real client would read these bytes from its socket or async stream,
+    # possibly in several pieces. Here the "transport" yields them once.
+    incoming = iter(
+        [
+            b"HTTP/1.1 200 OK\r\n"
+            b"Content-Type: text/plain; charset=utf-8\r\n"
+            b"Content-Length: 17\r\n"
+            b"\r\n"
+            b"Hello from h11r!\n"
+        ]
     )
-    client.receive_data(response_bytes)
     # --8<-- [end:response]
 
     # --8<-- [start:events]
@@ -47,6 +49,12 @@ def main() -> None:
                 response_body.extend(chunk)
             case h11r.EndOfMessage():
                 break
+            case h11r.NEED_DATA:
+                # Read only when h11r has no complete event. An exhausted
+                # transport gives empty bytes, which marks end of file.
+                client.receive_data(next(incoming, b""))
+            case h11r.ConnectionClosed():
+                raise ConnectionError("server closed before finishing the response")
 
     print(f"client received {status_code} with {bytes(response_body)!r}")
     # --8<-- [end:events]

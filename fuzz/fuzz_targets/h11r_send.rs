@@ -3,7 +3,7 @@
 mod common;
 
 use common::{MAX_EVENTS, assert_message, headers};
-use h11r::{Connection, Event, Headers, Limits, NextEvent, Request, Response, Role, Version};
+use h11r::{Connection, Event, Headers, Limits, NextEvent, Request, Response, Role};
 use h11r::{Method, StatusCode};
 use libfuzzer_sys::fuzz_target;
 
@@ -39,7 +39,7 @@ fn decode(mut connection: Connection, wire: &[u8], expected_body: &[u8]) {
                     break;
                 }
             }
-            NextEvent::NeedData | NextEvent::Paused => break,
+            NextEvent::NeedData | NextEvent::NeedResponse => break,
         }
     }
     assert_message(&events, &body, expected_body);
@@ -53,16 +53,15 @@ fn request_round_trip(control: u8, value: &[u8], body: &[u8]) {
     if !value.is_empty() {
         headers.push(b"X-Fuzz", value);
     }
-    let request = Request {
-        method: Method::from_bytes(if control & 2 == 0 { b"GET" } else { b"POST" }).unwrap(),
-        target: if control & 4 == 0 {
+    let request = Request::new(
+        Method::from_bytes(if control & 2 == 0 { b"GET" } else { b"POST" }).unwrap(),
+        if control & 4 == 0 {
             b"/".to_vec()
         } else {
             b"/items?q=1".to_vec()
         },
         headers,
-        http_version: Version::Http11,
-    };
+    );
     let mut sender = Connection::new(Role::Client, Limits::default());
     let mut wire = sender.send_request(request).unwrap();
     wire.extend(sender.send_data(body).unwrap());
@@ -75,12 +74,11 @@ fn request_round_trip(control: u8, value: &[u8], body: &[u8]) {
 }
 
 fn response_round_trip(control: u8, value: &[u8], body: &[u8]) {
-    let request = Request {
-        method: Method::from_bytes(b"GET").unwrap(),
-        target: b"/".to_vec(),
-        headers: headers([(b"Host", b"example.test")]),
-        http_version: Version::Http11,
-    };
+    let request = Request::new(
+        Method::from_bytes(b"GET").unwrap(),
+        b"/",
+        headers([(b"Host", b"example.test")]),
+    );
     let mut receiver = Connection::new(Role::Client, Limits::default());
     let request_wire = receiver.send_request(request).unwrap();
     receiver.end_of_message(Headers::new()).unwrap();
@@ -91,12 +89,7 @@ fn response_round_trip(control: u8, value: &[u8], body: &[u8]) {
     if !value.is_empty() {
         headers.push(b"X-Fuzz", value);
     }
-    let response = Response {
-        status: StatusCode::from_u16(200).unwrap(),
-        reason: b"OK".to_vec(),
-        headers,
-        http_version: Version::Http11,
-    };
+    let response = Response::new(StatusCode::OK, headers);
     let mut sender = Connection::new(Role::Server, Limits::default());
     sender.receive_data(&request_wire).unwrap();
     assert!(matches!(

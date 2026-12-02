@@ -6,9 +6,7 @@
 use criterion::{BatchSize, BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use h11r::Method;
 use h11r::StatusCode;
-use h11r::{
-    Connection, Event, Headers, Limits, NextEvent, Request, Response, Role, State, Version,
-};
+use h11r::{Connection, Event, Headers, Limits, NextEvent, Request, Response, Role, State};
 use std::hint::black_box;
 
 const REQUEST: &[u8] = b"GET /items?q=1 HTTP/1.1\r\n\
@@ -30,17 +28,7 @@ fn headers<const COUNT: usize>(fields: [(&[u8], &[u8]); COUNT]) -> Headers {
 }
 
 fn response(status: u16, headers: Headers) -> Response {
-    Response {
-        status: StatusCode::from_u16(status).unwrap(),
-        reason: if status == 204 {
-            b"No Content".as_slice()
-        } else {
-            b"OK".as_slice()
-        }
-        .to_vec(),
-        headers,
-        http_version: Version::Http11,
-    }
+    Response::new(StatusCode::from_u16(status).unwrap(), headers)
 }
 
 fn fixed_wire() -> Vec<u8> {
@@ -91,7 +79,7 @@ fn receive_fragmented(wire: &[u8], size: usize) -> Connection {
                 NextEvent::Event(event) => {
                     black_box(&event);
                 }
-                NextEvent::Paused => panic!("request parsing paused before a response"),
+                NextEvent::NeedResponse => panic!("a response is owed before the request ended"),
             }
         }
     }
@@ -104,18 +92,16 @@ fn reusable_cycle(connection: &mut Connection, reply: &Response) {
     black_box(connection.next_event().unwrap());
     black_box(connection.send_response(reply.clone()).unwrap());
     black_box(connection.end_of_message(Headers::new()).unwrap());
-    connection.start_next_cycle().unwrap();
 }
 
 fn client_with_fixed_body() -> Connection {
     let mut connection = Connection::new(Role::Client, Limits::default());
     connection
-        .send_request(Request {
-            method: Method::from_bytes(b"POST").unwrap(),
-            target: b"/upload".to_vec(),
-            headers: headers([(b"Host", b"example.test"), (b"Content-Length", b"65536")]),
-            http_version: Version::Http11,
-        })
+        .send_request(Request::new(
+            Method::POST,
+            b"/upload",
+            headers([(b"Host", b"example.test"), (b"Content-Length", b"65536")]),
+        ))
         .unwrap();
     connection
 }
@@ -181,7 +167,9 @@ fn check_workloads() {
                     NextEvent::Event(Event::Request(_)) => requests += 1,
                     NextEvent::Event(Event::EndOfMessage(_)) => ends += 1,
                     NextEvent::Event(event) => panic!("unexpected event {event:?}"),
-                    NextEvent::Paused => panic!("request parsing paused before a response"),
+                    NextEvent::NeedResponse => {
+                        panic!("a response is owed before the request ended")
+                    }
                 }
             }
         }

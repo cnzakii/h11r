@@ -45,7 +45,7 @@ server.listen(0, "127.0.0.1", () => console.log(server.address().port));
 def next_event(connection: h11r.Connection, transport: socket.socket) -> object:
     while True:
         event = connection.next_event()
-        if event is not h11r.ReceiveStatus.NEED_DATA:
+        if event is not h11r.NEED_DATA:
             return event
         connection.receive_data(transport.recv(65536))
 
@@ -88,7 +88,6 @@ def serve_echo(listener: socket.socket) -> int:
                 wire = head + connection.send_data(body)
             transport.sendall(wire + connection.end_of_message())
             served += 1
-            connection.start_next_cycle()
 
 
 @pytest.mark.skipif(CURL is None, reason="curl is not on PATH")
@@ -158,9 +157,7 @@ def test_h11r_client_exchanges_with_a_node_server() -> None:
                 b"streamed",
                 [("X-Checksum", "abc")],
             )
-            client.start_next_cycle()
             fixed = exchange("/fixed", [("Content-Length", "5")], b"fixed")
-            client.start_next_cycle()
             closing = exchange(
                 "/last", [("Content-Length", "0"), ("Connection", "close")], b""
             )

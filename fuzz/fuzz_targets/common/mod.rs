@@ -3,7 +3,8 @@
 
 use h11r::Method;
 use h11r::{
-    Connection, EndOfMessage, Event, Headers, Limits, NextEvent, Request, Role, State, Version,
+    Connection, EndOfMessage, Event, Headers, Limits, NextEvent, ProtocolError, Request, Role,
+    State,
 };
 
 pub(crate) const MAX_EVENTS: usize = 32;
@@ -36,6 +37,9 @@ pub(crate) fn connection(role: Role, control: u8) -> Connection {
     if control & 0x20 != 0 {
         connection = connection.lenient();
     }
+    if control & 0x10 != 0 {
+        connection = connection.transfer_encoding_overrides_content_length();
+    }
     if role == Role::Client {
         connection.send_request(client_request(control)).unwrap();
         if control & 0x03 == 3 {
@@ -62,16 +66,12 @@ fn client_request(control: u8) -> Request {
         ),
         _ => (b"GET".as_slice(), headers([(b"Host", b"example.test")])),
     };
-    Request {
-        method: Method::from_bytes(method).unwrap(),
-        target: if method == b"CONNECT" {
-            b"example.test:443".to_vec()
-        } else {
-            b"/".to_vec()
-        },
-        headers,
-        http_version: Version::Http11,
-    }
+    let target: &[u8] = if method == b"CONNECT" {
+        b"example.test:443"
+    } else {
+        b"/"
+    };
+    Request::new(Method::from_bytes(method).unwrap(), target, headers)
 }
 
 pub(crate) fn headers<const COUNT: usize>(fields: [(&[u8], &[u8]); COUNT]) -> Headers {
@@ -81,7 +81,12 @@ pub(crate) fn headers<const COUNT: usize>(fields: [(&[u8], &[u8]); COUNT]) -> He
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) enum Terminal {
     Complete,
-    Error { status: Option<u16> },
+    /// HTTP handed the connection over with these bytes of the next
+    /// protocol, which the caller reads from then on.
+    Switched(Vec<u8>),
+    Error {
+        status: Option<u16>,
+    },
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -90,7 +95,7 @@ pub(crate) struct Outcome {
     pub(crate) events: Vec<Event<'static>>,
     pub(crate) body: Vec<u8>,
     pub(crate) states: (State, State),
-    pub(crate) trailing: Vec<u8>,
+    pub(crate) buffered: usize,
 }
 
 /// Rebuilds a drained event without the input-buffer borrow. Body bytes are
@@ -103,6 +108,7 @@ pub(crate) fn detach(event: Event<'_>) -> Event<'static> {
         Event::EndOfMessage(end) => Event::EndOfMessage(end),
         Event::ConnectionClosed => Event::ConnectionClosed,
         Event::Data(_) => unreachable!("data events are drained into the body"),
+        Event::ProtocolSwitched(_) => unreachable!("a switch ends the poll with its bytes"),
     }
 }
 
@@ -113,24 +119,64 @@ pub(crate) fn poll(
     budget: usize,
 ) -> Terminal {
     for _ in 0..budget {
-        match connection.next_event() {
-            Ok(NextEvent::Event(Event::Data(data))) => body.extend_from_slice(data.data),
+        let reusable = connection.keep_alive();
+        // `Some` ends the poll; the flag says HTTP input is over.
+        let end = match connection.next_event() {
+            Ok(NextEvent::Event(Event::Data(data))) => {
+                body.extend_from_slice(data.data);
+                None
+            }
+            Ok(NextEvent::Event(Event::ProtocolSwitched(switched))) => {
+                Some((Terminal::Switched(switched.trailing_data.to_vec()), true))
+            }
             Ok(NextEvent::Event(event)) => {
                 let closed = matches!(event, Event::ConnectionClosed);
                 events.push(detach(event));
-                if closed {
-                    return Terminal::Complete;
-                }
+                closed.then_some((Terminal::Complete, true))
             }
-            Ok(NextEvent::NeedData | NextEvent::Paused) => return Terminal::Complete,
+            Ok(NextEvent::NeedData) => Some((Terminal::Complete, false)),
+            Ok(NextEvent::NeedResponse) => {
+                assert!(
+                    matches!(
+                        connection.local_state(),
+                        State::SendResponse | State::SendBody
+                    ),
+                    "NeedResponse without a response to finish"
+                );
+                Some((Terminal::Complete, false))
+            }
             Err(error) => {
-                return Terminal::Error {
-                    status: error.suggested_status_code(),
-                };
+                assert!(matches!(error, ProtocolError::Remote(_)), "{error}");
+                Some((
+                    Terminal::Error {
+                        status: error.suggested_status_code(),
+                    },
+                    true,
+                ))
             }
+        };
+        assert!(
+            reusable || !connection.keep_alive(),
+            "keep_alive became true again"
+        );
+        if let Some((terminal, over)) = end {
+            if over {
+                assert_input_is_over(connection);
+            }
+            return terminal;
         }
     }
     panic!("next_event made unbounded progress without new input")
+}
+
+/// After a close, a switch or an error, no event follows and no byte is
+/// taken.
+pub(crate) fn assert_input_is_over(connection: &mut Connection) {
+    assert!(matches!(
+        connection.next_event(),
+        Err(ProtocolError::Local(_))
+    ));
+    assert!(connection.receive_data(b"x").is_err());
 }
 
 pub(crate) fn finish(
@@ -139,13 +185,12 @@ pub(crate) fn finish(
     body: Vec<u8>,
     terminal: Terminal,
 ) -> Outcome {
-    let trailing = connection.trailing_data().0.to_vec();
     Outcome {
         terminal,
         events,
         body,
         states: (connection.local_state(), connection.peer_state()),
-        trailing,
+        buffered: connection.buffered_len(),
     }
 }
 
