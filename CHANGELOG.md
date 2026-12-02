@@ -2,7 +2,7 @@
 
 User-visible changes to h11r are recorded here.
 
-## [Unreleased]
+## [0.5.0] - 2026-12-02
 
 The receive API is redesigned: what `next_event()` returns is either an event
 that happened once, a wait that says why there is none yet, or the end of
