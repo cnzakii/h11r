@@ -1,8 +1,8 @@
 # h11r Repository Guidance
 
-Read [CONTRIBUTING.md](CONTRIBUTING.md) first: its setup, checks, protocol
-decision rules, code conventions and test rules apply to every change. This
-file adds what an agent needs beyond them.
+Read [CONTRIBUTING.md](CONTRIBUTING.md) first: its setup, checks, and code
+and test rules, including how protocol behavior is decided, apply to every
+change. This file adds what an agent needs beyond them.
 
 ## Product Boundary
 
@@ -65,6 +65,16 @@ file adds what an agent needs beyond them.
   changelog together; a Rust contract in its code, rustdoc, tests and
   changelog.
 - Tests never import from each other; shared fixtures live in `conftest.py`.
+- Put a test where its claim comes from: `crates/h11r/tests/conformance.rs`
+  for an RFC requirement, citing the section; `crates/h11r/tests/protocol.rs`
+  for engine behavior; `crates/h11r-python/tests` for the Python API; the
+  `test_interop*.py` files there for h11, wsproto, the standard library,
+  llhttp, curl and Node.js; `fuzz` for hostile input. A legitimate difference
+  from llhttp is a row, with its RFC section, in the `DIFFERENCES` table of
+  `test_interop_llhttp.py`, never a looser comparison.
+- Name a test as its claim, and assert the whole observable result, such as
+  the complete wire bytes, with `pytest.raises(..., match=...)` on the part
+  of an error the caller relies on.
 - Verify platform-specific behavior on that platform. For a fix, break the
   code once by hand and confirm a test fails.
 - Run the checks of CONTRIBUTING.md on what you touch, and report exactly
