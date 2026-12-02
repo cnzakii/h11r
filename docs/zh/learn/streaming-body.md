@@ -63,7 +63,7 @@ streamed 36 bytes without collecting the body
 --8<-- "examples/python/streaming_body.py:server"
 ```
 
-服务器每收到一个 `Data` 事件就更新校验和，只保留累计的字节数。尾部字段随 `EndOfMessage` 到达，排在最后一个 `Data` 事件之后，所以在这里比较校验和。`Headers.get_all()` 返回某个字段的所有值，字段名不区分大小写。
+服务器每收到一个 `Data` 事件就更新校验和，只保留累计的字节数。尾部字段随 `EndOfMessage` 到达，排在最后一个 `Data` 事件之后，所以在这里比较校验和。`Headers.get_all()` 返回某个字段的所有值，匹配字段名时不区分大小写。
 
 这里三段恰好对应三个事件，但传输途中可能被拆分或合并；程序必须能处理任意多个 `Data` 事件。
 

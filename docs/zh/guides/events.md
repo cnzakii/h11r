@@ -28,7 +28,7 @@ description: next_event() 会返回什么、按什么顺序返回，以及每种
 | 等待 | 含义 | 处理方式 |
 | --- | --- | --- |
 | `NEED_DATA` | 缓冲区里没有完整的事件 | 读取传输层，把字节传进来 |
-| `NEED_RESPONSE` | 服务器还欠着响应（服务器） | 把响应发完，不要读取 |
+| `NEED_RESPONSE` | 服务器还欠着响应；仅服务器 | 把响应发完，不要读取 |
 
 `next_event()` 返回 `ConnectionClosed` 或 `ProtocolSwitched`，或者抛出 `RemoteProtocolError` 之后，HTTP 就结束了。此后 `next_event()` 和 `receive_data()` 都会抛出 `LocalProtocolError`。
 
@@ -47,9 +47,9 @@ match connection.next_event():
     case h11r.NEED_DATA:
         connection.receive_data(transport.recv(65536))
     case h11r.NEED_RESPONSE:
-        ...  # 把响应发完
+        ...  # finish sending the response
     case h11r.ConnectionClosed() | h11r.ProtocolSwitched():
-        ...  # HTTP 已结束，不要再轮询
+        ...  # HTTP is over: stop polling
 ```
 
 `h11r.NEED_DATA` 和 `h11r.NEED_RESPONSE` 就是 `ReceiveStatus` 的两个成员，只是名字更短。
@@ -58,7 +58,7 @@ match connection.next_event():
 
 一次读取可能只包含一个事件的一部分，也可能包含好几条完整的消息。无论采用哪种分帧方式，一个主体都可能分成任意多个 `Data` 事件送达。要靠 `EndOfMessage` 判断消息结束，而不是靠读取的长度。
 
-当对端使用分块传输编码时，`Data.chunk_start` 和 `Data.chunk_end` 表示这一段是否是某个分块的开头或结尾。
+当对端使用分块传输编码时，`Data.chunk_start` 和 `Data.chunk_end` 表示这一段是否是某个分块的开头或结尾。多数程序可以忽略它们。
 
 ## 文件结束 {#end-of-file}
 

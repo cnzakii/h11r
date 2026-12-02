@@ -62,7 +62,7 @@ client received WebSocket text: 'welcome'
 
 `101 Switching Protocols` 响应表示接受切换（[RFC 9110 第 15.2.2 节](https://www.rfc-editor.org/rfc/rfc9110#section-15.2.2)）。这条连接上的 HTTP 随该响应消息头末尾的空行一同结束。要拒绝切换，就改为发送一个最终响应，连接仍然是 HTTP。
 
-服务器下一次调用 `next_event()` 会得到 `ProtocolSwitched`，这是它的最后一个事件。其中的 `trailing_data` 是客户端在请求之后发来的字节，这里还没有。
+服务器下一次调用 `next_event()` 会得到 `ProtocolSwitched`，这是它的最后一个事件。其中的 `trailing_data` 是客户端在请求之后发来的字节，这里还没有任何字节。
 
 ## 把字节交出去 {#hand-the-bytes-on}
 

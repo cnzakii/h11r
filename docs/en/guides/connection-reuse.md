@@ -93,7 +93,7 @@ longer tell where a message starts
 ([RFC 9112 §9.2](https://www.rfc-editor.org/rfc/rfc9112#section-9.2)). As
 soon as a client connection receives such bytes, `keep_alive` becomes false,
 and the next `next_event()` raises `RemoteProtocolError`. The response before
-them was already delivered whole. Empty lines (CRLF) alone are discarded.
+them was already delivered whole. Bytes that are only empty lines (CRLF) are discarded.
 
 ## Respond before the request body has arrived
 

@@ -35,7 +35,7 @@ connection is ready for another request
 
 `socket.socketpair()` 在同一个进程里返回两个相连的套接字，所以既不打开端口，也不连接任何服务器。下面各节按程序的执行顺序讲解，代码都摘自 `round_trip.py`，无需再输入。
 
-## 创建传输和两个端点 {#create-the-transport-and-both-endpoints}
+## 创建传输层和两个端点 {#create-the-transport-and-both-endpoints}
 
 ```python
 --8<-- "examples/python/round_trip.py:setup"
@@ -95,7 +95,7 @@ connection is ready for another request
 --8<-- "examples/python/round_trip.py:reuse"
 ```
 
-一条 HTTP/1.1 连接可以依次承载多个请求和响应（[RFC 9112 第 9.3 节](https://www.rfc-editor.org/rfc/rfc9112#section-9.3)）。请求和响应都完成后，两端各自就已经为下一次交换做好了准备；套接字保持打开。`keep_alive` 表示这次交换是否允许复用，发送下一个请求之前先检查它。
+一条 HTTP/1.1 连接可以依次承载多个请求和响应（[RFC 9112 第 9.3 节](https://www.rfc-editor.org/rfc/rfc9112#section-9.3)）。请求和响应都完成后，两端各自就已自动为下一次交换做好了准备；套接字保持打开。`keep_alive` 表示这次交换是否允许复用，发送下一个请求之前先检查它。
 
 想看主体如何传递，可以修改请求中高亮的两行，改为发送 `b"hello"`，并把 `Content-Length` 改成 `5`：
 

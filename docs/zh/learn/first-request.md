@@ -93,7 +93,7 @@ client received 200 with b'Hello from h11r!\n'
 
 `next_event()` 每次返回一个事件，说明收到的字节意味着什么：`Response` 对应消息头，`Data` 对应主体的一段，`EndOfMessage` 表示响应已经完整。主体可能分成任意多个 `Data` 事件送达，所以程序一直收集，直到 `EndOfMessage`。事件支持按字段 `match`。
 
-`h11r.NEED_DATA` 表示 h11r 手里没有完整的事件，这时程序才去读取传输层，并把读到的内容交给 `receive_data()`。客户端只在这一处读取。读到空值表示文件结束（EOF），此后 h11r 报告 `ConnectionClosed`；如果响应被截断，则报告错误。
+`h11r.NEED_DATA` 表示 h11r 手里没有完整的事件，这时程序才去读取传输层，并把读到的内容交给 `receive_data()`。客户端只在这一处读取。读到空字节串表示文件结束（EOF），此后 h11r 报告 `ConnectionClosed`；如果响应被截断，则报告错误。
 
 ## 回顾 {#recap}
 
