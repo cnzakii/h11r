@@ -55,7 +55,7 @@ curl -I http://127.0.0.1:8080/
 
 发送 `Expect: 100-continue` 的客户端会先等待一个中间响应，再发送主体（[RFC 9110 第 10.1.1 节](https://www.rfc-editor.org/rfc/rfc9110#section-10.1.1)）。`client_is_waiting_for_100_continue` 告诉你何时该发送 `100 Continue`。
 
-主体大小限制属于应用，而不属于 h11r。`content_length`（即 `Content-Length` 声明的长度）超过 `MAX_REQUEST_BODY` 的请求，会在服务器发送 `100 Continue` 之前就被拒绝，客户端不会去发送一个注定被拒的主体。从 `content_length` 读取长度，而不是自己解析这个字段，也能正确处理 `Content-Length: 5, 5` 这样合法的列表。分块主体的 `content_length` 为 `None`，服务器就累计每个 `Data` 事件的字节数，一旦超过限制就停止。在任何 `Request` 之前出现的 `ConnectionClosed`，说明客户端关闭了一条空闲连接，循环随之正常结束。
+主体大小限制属于应用，而不属于 h11r。`content_length`（即 `Content-Length` 声明的长度）超过 `MAX_REQUEST_BODY` 的请求，会在服务器发送 `100 Continue` 之前就被拒绝，因此客户端不会发送一个注定被拒的主体。从 `content_length` 读取长度，而不是自己解析这个字段，也能正确处理 `Content-Length: 5, 5` 这样合法的列表。分块主体的 `content_length` 为 `None`，服务器就累计每个 `Data` 事件的字节数，一旦超过限制就停止。在任何 `Request` 之前出现的 `ConnectionClosed`，说明客户端关闭了一条空闲连接，循环随之正常结束。
 
 ## 应对错误和超时 {#answer-errors-and-timeouts}
 

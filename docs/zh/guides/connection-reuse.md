@@ -66,7 +66,7 @@ both pipelined responses were sent in request order
 
 ## 客户端不使用流水线 {#clients-do-not-pipeline}
 
-客户端连接会等每个响应到达后才发送下一个请求。完整响应之后到达的字节不是对任何请求的应答，客户端也就无法再判断消息从哪里开始（[RFC 9112 第 9.2 节](https://www.rfc-editor.org/rfc/rfc9112#section-9.2)）。客户端连接一收到这样的字节，`keep_alive` 就变为假，下一次 `next_event()` 会抛出 `RemoteProtocolError`。在它们之前的那个响应已经完整交付。只有空行（CRLF）时，这些空行会被丢弃。
+客户端连接会等每个响应到达后才发送下一个请求。完整响应之后到达的字节不是对任何请求的应答，客户端也就无法再判断消息从哪里开始（[RFC 9112 第 9.2 节](https://www.rfc-editor.org/rfc/rfc9112#section-9.2)）。客户端连接一收到这样的字节，`keep_alive` 就变为假，下一次 `next_event()` 会抛出 `RemoteProtocolError`。在它们之前的那个响应已经完整交付。仅由空行（CRLF）构成的字节会被直接丢弃。
 
 ## 在请求主体到齐之前响应 {#respond-before-the-request-body-has-arrived}
 

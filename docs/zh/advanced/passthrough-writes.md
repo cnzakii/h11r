@@ -47,7 +47,7 @@ upload exchange is complete and the connection is reusable
 
 `send_data_parts()` 返回 `(prefix, original_object, suffix)`：主体之前的分帧、你传入的同一个对象，以及主体之后的分帧。使用分块传输编码时，前缀是十六进制的分块长度（`37` 即 55），后缀结束这个分块；使用 `Content-Length` 时，两者都为空。
 
-依次写出前缀、恰好 `nbytes` 个字节的主体，然后是后缀。这里主体通过 [`socket.sendfile()`](https://docs.python.org/3/library/socket.html#socket.socket.sendfile) 发出，它在平台支持时使用 `os.sendfile()`。h11r 已经把主体计为已发送，所以如果某次部分写入无法续写，就要丢弃这个连接。
+依次写出前缀、恰好 `nbytes` 个字节的主体，然后是后缀。这里主体通过 [`socket.sendfile()`](https://docs.python.org/3/library/socket.html#socket.socket.sendfile) 发出，它在平台支持时使用 `os.sendfile()`。h11r 已经把主体计为已发送，所以如果某次部分写入无法续写，就要丢弃这条连接。
 
 ## 接收时避免多余的复制 {#receive-without-an-extra-copy}
 

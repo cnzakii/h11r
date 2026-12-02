@@ -31,7 +31,7 @@ its reason is gone:
 | Wait | Meaning | What to do |
 | --- | --- | --- |
 | `NEED_DATA` | no complete event is buffered | read the transport, pass the bytes in |
-| `NEED_RESPONSE` | the server owes its response (server) | finish sending the response; do not read |
+| `NEED_RESPONSE` | the server owes its response; servers only | finish sending the response; do not read |
 
 HTTP is over once `next_event()` has returned `ConnectionClosed` or
 `ProtocolSwitched`, or raised `RemoteProtocolError`. From then on both

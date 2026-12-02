@@ -19,7 +19,7 @@ return, and read what happened from `next_event()`.
 | read or pass header fields | [`Headers`](headers.md#h11r.Headers) |
 | reuse the connection | the `keep_alive` attribute of [`Connection`](connection.md#h11r.Connection) |
 | hand the connection to another protocol | [`ProtocolSwitched`](events.md#h11r.ProtocolSwitched) |
-| handle failures | [Exceptions](errors.md) |
+| handle failures | [Errors](errors.md) |
 
 The Rust crate has its own API reference on
 [docs.rs](https://docs.rs/h11r).

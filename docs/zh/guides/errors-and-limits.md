@@ -11,7 +11,7 @@ h11r 会抛出两类协议错误。本指南说明每一类的含义、出错之
 
 两者都派生自 `ProtocolError`。
 
-- `LocalProtocolError`：你的程序请求了当前状态或分帧所不允许的操作，例如发送第二个响应头，或者发送超过 `Content-Length` 声明的主体字节。这次调用不改变任何东西，连接保持调用之前的样子。
+- `LocalProtocolError`：你的程序请求了当前状态或分帧所不允许的操作，例如发送第二个响应的消息头，或者发送超过 `Content-Length` 声明的主体字节。这次调用不改变任何东西，连接保持调用之前的样子。
 - `RemoteProtocolError`：对端发送了无效的 HTTP，或者超出了某个入站限制。连接中对端那一侧无法再继续，所以再次调用 `next_event()` 或 `receive_data()` 会抛出 `LocalProtocolError`。
 
 ## 区分对端错误 {#tell-peer-failures-apart}
@@ -23,10 +23,10 @@ h11r 会抛出两类协议错误。本指南说明每一类的含义、出错之
 | `MALFORMED` | 起始行、字段、请求目标或 `Host` 违反语法 | 400 |
 | `FRAMING` | 发来的长度不可信：`Content-Length` 与 `Transfer-Encoding` 无效或相互冲突，或者分块损坏 | 400 |
 | `UNSUPPORTED` | 对请求使用了 `chunked` 以外的传输编码 | 501 |
-| `TOO_LARGE` | 超出 `max_head_bytes` 或 `max_header_count` | 请求行为 414，消息头为 431，其余为 400 |
+| `TOO_LARGE` | 超出 `max_head_bytes` 或 `max_header_count` | 请求行超限为 414，消息头超限为 431，其余为 400 |
 | `TRUNCATED` | 在一条消息中途关闭连接 | 400 |
 | `NO_RESPONSE` | 在请求之后、响应的第一个字节之前关闭连接（客户端） | |
-| `UNEXPECTED` | 发送了当前状态不允许的消息，例如不对应任何请求的字节，或没有选择所提议协议的 `101` | 400 |
+| `UNEXPECTED` | 发送了当前状态不允许的消息，例如不对应任何请求的字节，或所选协议不在提议之列的 `101` | 400 |
 
 服务器关闭了连接池中的空闲连接时，客户端在这条连接上得到的就是 `NO_RESPONSE`：请求从未得到应答，如果它是幂等的，客户端可以在新连接上重新发送（[RFC 9110 第 9.2.2 节](https://www.rfc-editor.org/rfc/rfc9110#section-9.2.2)）。`TRUNCATED` 表示已经收到部分响应，服务器可能已经处理了这个请求。
 
@@ -46,7 +46,7 @@ connection = h11r.Connection(
 )
 ```
 
-`max_head_bytes` 分别限制每个请求或响应的消息头、每个尾部字段节（trailer section）、每个分块长度行，以及一条消息中所有分块扩展的总量。`max_header_count` 限制每个消息头或尾部字段节中的字段数。上面的值就是默认值。无论传输层如何切分，超出限制的部分都会以同样的错误失败。
+`max_head_bytes` 分别限制每个请求或响应的消息头、每个尾部字段节（trailer section）、每个分块长度行，以及一条消息中所有分块扩展的总量。`max_header_count` 限制每个消息头或尾部字段节中的字段数。上面的值就是默认值。超出限制的那一段内容无论被传输层如何切分，都会以同样的错误失败。
 
 主体大小、超时、并发和传输层的背压（backpressure）由你的程序负责，`next_event()` 返回 `NEED_RESPONSE` 期间收到的字节也是如此。要在读取主体之前拒绝过大的主体，可以检查 `Request` 事件的 `content_length`，并以 413 应答。
 
@@ -71,7 +71,7 @@ connection = h11r.Connection(h11r.Role.CLIENT, lenient=True)
 
 ### 同时带有 Transfer-Encoding 和 Content-Length {#transfer-encoding-with-content-length}
 
-同时带有 `Transfer-Encoding` 和 `Content-Length` 的响应默认会失败。RFC 9112 规定以 `Transfer-Encoding` 为准，但也指出这样的消息“可能意味着请求走私……或响应拆分（response splitting）的企图……应当作为错误处理”（[RFC 9112 第 6.3 节](https://www.rfc-editor.org/rfc/rfc9112#section-6.3)）。接受它会改变消息的分帧方式，所以它有一个独立于 `lenient` 的单独选项：
+同时带有 `Transfer-Encoding` 和 `Content-Length` 的响应默认会失败。RFC 9112 规定以 `Transfer-Encoding` 为准，但也指出这样的消息“可能意味着请求走私……或响应拆分（response splitting）的企图……应当作为错误处理”（[RFC 9112 第 6.3 节](https://www.rfc-editor.org/rfc/rfc9112#section-6.3)）。接受它会改变消息的分帧方式，所以它有自己的选项，与 `lenient` 相互独立：
 
 ```python
 connection = h11r.Connection(
@@ -79,7 +79,7 @@ connection = h11r.Connection(
 )
 ```
 
-此时由 `Transfer-Encoding` 为响应分帧，`Content-Length` 无论取什么值都会被忽略，因此对分块内容，`Response` 事件的 `content_length` 为 `None`；该字段仍保留在 `headers` 中，所以代理在转发响应之前必须把它删掉。之后连接不再复用：`keep_alive` 变为 false。关闭连接只损失复用，从不影响互操作性，这与 Go 一致，而 curl 和 hyper 会继续复用连接。带有 `Transfer-Encoding` 的 HTTP/1.0 响应仍然失败（[RFC 9112 第 6.1 节](https://www.rfc-editor.org/rfc/rfc9112#section-6.1)），同时带有这两个字段的请求始终会被拒绝，因此该选项对服务器端连接没有任何影响。
+此时由 `Transfer-Encoding` 为响应分帧，`Content-Length` 无论取什么值都会被忽略，因此对分块内容，`Response` 事件的 `content_length` 为 `None`；该字段仍保留在 `headers` 中，所以代理在转发响应之前必须把它删掉。之后连接不再复用：`keep_alive` 变为假。关闭连接只损失复用，从不影响互操作性，这与 Go 一致，而 curl 和 hyper 会继续复用连接。带有 `Transfer-Encoding` 的 HTTP/1.0 响应仍然失败（[RFC 9112 第 6.1 节](https://www.rfc-editor.org/rfc/rfc9112#section-6.1)），同时带有这两个字段的请求始终会被拒绝，因此该选项对服务器端连接没有任何影响。
 
 ## 下一步 {#next-steps}
 
