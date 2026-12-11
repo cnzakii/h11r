@@ -20,13 +20,12 @@ transport to write; bytes your transport reads go to `receive_data`, and
 
 ```rust
 use h11r::{
-    Connection, Event, Headers, Limits, Method, NextEvent, Request, Response, Role, State,
-    StatusCode,
+    Connection, Event, Headers, Method, NextEvent, Request, Response, Role, State, StatusCode,
 };
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let mut client = Connection::new(Role::Client, Limits::default());
-    let mut server = Connection::new(Role::Server, Limits::default());
+    let mut client = Connection::new(Role::Client);
+    let mut server = Connection::new(Role::Server);
 
     // The client serializes a request head and its (empty) body.
     let mut wire = client.send_request(Request::new(
@@ -100,6 +99,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
   `keep_alive` is `true`, the connection is ready for the next one.
 - Write every byte returned by a send method, in order, before the next send.
   Follow a head with any number of `send_data` calls and `end_of_message`.
+  `send_data_framing` sends body bytes without copying them: write its
+  `prefix`, the body, then its `suffix`.
 - `Headers` keeps fields in order with their original casing; build it from
   pairs such as `Headers::from([("Host", "example.test")])`.
 - `RemoteProtocolError` reports invalid peer input, classified by `kind()`.
@@ -110,8 +111,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
   not allow. `next_event` returns either as a `ProtocolError`.
 - When `keep_alive` is `false`, close the transport after the exchange.
 
-`Limits` bound each inbound head or trailer section. Body size, timeouts, and
-read back-pressure remain the caller's policy.
+`Limits` bound each inbound head or trailer section; set them with
+`Connection::new(role).limits(Limits::default().with_max_header_count(50)?)`.
+Body size, timeouts, and read back-pressure remain the caller's policy.
 
 The [documentation site][python-docs] explains the protocol model in depth; its
 examples use the Python API, which mirrors these Rust types.

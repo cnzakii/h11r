@@ -7,6 +7,8 @@ description: Connection.next_event() 返回的事件和等待。
 
 `Connection.next_event()` 返回下列事件之一；没有就绪的事件时，返回一个 `ReceiveStatus` 等待。每个事件都是不可变对象，`repr()` 清晰易读，所有事件类都支持按字段 `match`。每种事件要求你的程序做什么，见[处理事件](../guides/events.md)。
 
+::: h11r.Event
+
 ## 消息头 {#message-heads}
 
 ::: h11r.Request

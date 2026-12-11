@@ -73,9 +73,13 @@ fuzz_target!(|input: &[u8]| {
     let limits = if control & 0x80 == 0 {
         Limits::default()
     } else {
-        Limits::new(512, 8).unwrap()
+        Limits::default()
+            .with_max_head_bytes(512)
+            .unwrap()
+            .with_max_header_count(8)
+            .unwrap()
     };
-    let mut server = Connection::new(Role::Server, limits);
+    let mut server = Connection::new(Role::Server).limits(limits);
     server.receive_data(wire).unwrap();
     // Without EOF the client never closes, so only the server's choices and
     // the request can end keep-alive.

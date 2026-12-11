@@ -80,7 +80,7 @@ impl PyHeaders {
         self.fields.len()
     }
 
-    #[pyo3(signature = (pair, *bounds))]
+    #[pyo3(signature = (pair, /, *bounds))]
     fn index(
         &self,
         py: Python<'_>,
@@ -97,6 +97,7 @@ impl PyHeaders {
             .map(Bound::unbind)
     }
 
+    #[pyo3(signature = (pair, /))]
     fn count(&self, py: Python<'_>, pair: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
         self.items(py)?
             .call_method1("count", (pair,))

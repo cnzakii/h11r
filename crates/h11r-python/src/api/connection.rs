@@ -33,9 +33,11 @@ impl PyConnection {
         lenient: bool,
         transfer_encoding_overrides_content_length: bool,
     ) -> PyResult<Self> {
-        let limits = core::Limits::new(max_head_bytes, max_header_count)
+        let limits = core::Limits::default()
+            .with_max_head_bytes(max_head_bytes)
+            .and_then(|limits| limits.with_max_header_count(max_header_count))
             .map_err(|error| PyValueError::new_err(error.to_string()))?;
-        let mut connection = core::Connection::new(super::role(role)?, limits);
+        let mut connection = core::Connection::new(super::role(role)?).limits(limits);
         if lenient {
             connection = connection.lenient();
         }
@@ -57,9 +59,10 @@ impl PyConnection {
     }
 
     fn next_event(&mut self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        if let Some(data) = self.1.pop_front() {
-            let len = data.bind(py).as_bytes().len();
+        if let Some(len) = self.1.front().map(|data| data.bind(py).as_bytes().len()) {
             let (chunk_start, chunk_end) = self.0.next_event_in_place(len).map_err(local_error)?;
+            // The held chunk leaves the queue only once the core accepted it.
+            let data = self.1.pop_front().expect("the front chunk was just read");
             return data_to_py(py, data, chunk_start, chunk_end);
         }
         match self
@@ -130,11 +133,11 @@ impl PyConnection {
         data: Py<PyAny>,
     ) -> PyResult<(Py<PyBytes>, Py<PyAny>, Py<PyBytes>)> {
         let length = body_nbytes(data.bind(py))?;
-        let (prefix, suffix) = self.0.send_data_framing(length).map_err(local_error)?;
+        let framing = self.0.send_data_framing(length).map_err(local_error)?;
         Ok((
-            PyBytes::new(py, &prefix).unbind(),
+            PyBytes::new(py, &framing.prefix).unbind(),
             data,
-            PyBytes::new(py, suffix).unbind(),
+            PyBytes::new(py, framing.suffix).unbind(),
         ))
     }
 

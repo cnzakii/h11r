@@ -3,7 +3,7 @@
 mod common;
 
 use common::{MAX_EVENTS, assert_message, headers};
-use h11r::{Connection, Event, Headers, Limits, NextEvent, Request, Response, Role};
+use h11r::{Connection, Event, Headers, NextEvent, Request, Response, Role};
 use h11r::{Method, StatusCode};
 use libfuzzer_sys::fuzz_target;
 
@@ -62,15 +62,11 @@ fn request_round_trip(control: u8, value: &[u8], body: &[u8]) {
         },
         headers,
     );
-    let mut sender = Connection::new(Role::Client, Limits::default());
+    let mut sender = Connection::new(Role::Client);
     let mut wire = sender.send_request(request).unwrap();
     wire.extend(sender.send_data(body).unwrap());
     wire.extend(sender.end_of_message(Headers::new()).unwrap());
-    decode(
-        Connection::new(Role::Server, Limits::default()),
-        &wire,
-        body,
-    );
+    decode(Connection::new(Role::Server), &wire, body);
 }
 
 fn response_round_trip(control: u8, value: &[u8], body: &[u8]) {
@@ -79,7 +75,7 @@ fn response_round_trip(control: u8, value: &[u8], body: &[u8]) {
         b"/",
         headers([(b"Host", b"example.test")]),
     );
-    let mut receiver = Connection::new(Role::Client, Limits::default());
+    let mut receiver = Connection::new(Role::Client);
     let request_wire = receiver.send_request(request).unwrap();
     receiver.end_of_message(Headers::new()).unwrap();
 
@@ -90,7 +86,7 @@ fn response_round_trip(control: u8, value: &[u8], body: &[u8]) {
         headers.push(b"X-Fuzz", value);
     }
     let response = Response::new(StatusCode::OK, headers);
-    let mut sender = Connection::new(Role::Server, Limits::default());
+    let mut sender = Connection::new(Role::Server);
     sender.receive_data(&request_wire).unwrap();
     assert!(matches!(
         sender.next_event().unwrap(),

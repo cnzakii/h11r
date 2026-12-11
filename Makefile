@@ -5,9 +5,9 @@
 # skip stripping. Remove once stable Rust ships LLVM commit 18c1cbce.
 export CARGO_PROFILE_RELEASE_STRIP := false
 
-.PHONY: check lint test-rust test-python fuzz docs docs-serve coverage
+.PHONY: check lint test-rust develop test-python stubtest fuzz docs docs-serve coverage
 
-check: lint test-rust test-python docs
+check: lint test-rust test-python stubtest docs
 
 # The hooks in .pre-commit-config.yaml are the one definition of lint.
 lint:
@@ -16,9 +16,17 @@ lint:
 test-rust:
 	cargo test --workspace --all-features --locked
 
-test-python:
+# Both targets below import the extension, so they build it first rather than
+# trust whatever build is installed; make runs this once per invocation.
+develop:
 	uv --directory crates/h11r-python run --locked maturin develop --release
+
+test-python: develop
 	uv run --locked pytest
+
+# stubtest checks _core.pyi against the extension's runtime signatures.
+stubtest: develop
+	uv run --locked python -m mypy.stubtest h11r
 
 # A deterministic pull-request-sized budget; see fuzz/README.md. The explicit
 # target stops a prebuilt musl cargo-fuzz from defaulting to its own triple,

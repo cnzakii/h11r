@@ -38,6 +38,8 @@ jobs:
           components: rustfmt, clippy
       - run: uv sync --locked
       - run: uv run --locked pre-commit run --all-files
+      - name: Check the type stub against the extension
+        run: make stubtest
 
   rust:
     name: Rust ${{ matrix.toolchain }}

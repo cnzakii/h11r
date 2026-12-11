@@ -68,7 +68,7 @@ def websocket_accept(request: h11r.Request) -> bytes:
     return base64.b64encode(hashlib.sha1(key + WEBSOCKET_GUID).digest())
 
 
-def next_supplied_event(connection: h11r.Connection) -> object:
+def next_supplied_event(connection: h11r.Connection) -> h11r.Event | h11r.ReceiveStatus:
     """Return the next event when the complete input is already supplied."""
     event = connection.next_event()
     if event is h11r.NEED_DATA:

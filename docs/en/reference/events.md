@@ -11,6 +11,8 @@ wait when no event is ready. Each event is an immutable object with a readable
 [Handle events](../guides/events.md) describes what each one asks of your
 program.
 
+::: h11r.Event
+
 ## Message heads
 
 ::: h11r.Request

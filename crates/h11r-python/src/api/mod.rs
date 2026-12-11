@@ -151,7 +151,10 @@ fn remote_error(py: Python<'_>, error: core::RemoteProtocolError) -> PyErr {
     let value = exception.value(py);
     let set = || {
         value.setattr("kind", ERROR_KIND.member(py, error.kind())?)?;
-        value.setattr("suggested_status_code", error.suggested_status_code())
+        value.setattr(
+            "suggested_status_code",
+            error.suggested_status_code().map(StatusCode::as_u16),
+        )
     };
     match set() {
         Ok(()) => exception,
@@ -187,6 +190,20 @@ pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<PyConnectionClosed>()?;
     module.add_class::<PyProtocolSwitched>()?;
     module.add_class::<PyConnection>()?;
+    // The union of the event classes, for annotations and `isinstance`.
+    let event = [
+        py.get_type::<PyInformationalResponse>(),
+        py.get_type::<PyResponse>(),
+        py.get_type::<PyData>(),
+        py.get_type::<PyEndOfMessage>(),
+        py.get_type::<PyConnectionClosed>(),
+        py.get_type::<PyProtocolSwitched>(),
+    ]
+    .iter()
+    .try_fold(py.get_type::<PyRequest>().into_any(), |union, class| {
+        union.bitor(class)
+    })?;
+    module.add("Event", event)?;
     module.add("ProtocolError", module.py().get_type::<ProtocolError>())?;
     module.add(
         "LocalProtocolError",

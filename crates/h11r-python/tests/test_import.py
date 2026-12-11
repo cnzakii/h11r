@@ -13,6 +13,7 @@ def test_public_import_surface() -> None:
         "Data",
         "EndOfMessage",
         "ErrorKind",
+        "Event",
         "Headers",
         "InformationalResponse",
         "LocalProtocolError",

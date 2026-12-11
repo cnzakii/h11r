@@ -4,13 +4,13 @@ use super::{Connection, Polled, content_forbidden, request_event};
 use crate::state::StateEvent;
 use crate::wire::{
     Chunk, Fields, Framing, Reader, Section, SectionProgress, find_crlf, incomplete_line_len,
-    local, only_empty_lines, parse_chunk_header, parse_request_head, parse_response_head,
-    parse_trailers, reader, remote, start_line_unfinished, trim_ows_end, upgrade_protocols,
-    valid_request_target,
+    lines_so_far, local, only_empty_lines, parse_chunk_header, parse_request_head,
+    parse_response_head, parse_trailers, reader, remote, start_line_unfinished, trim_ows_end,
+    upgrade_protocols, valid_request_target,
 };
 use crate::{
     Data, EndOfMessage, ErrorKind, Event, Headers, LocalProtocolError, NextEvent, ProtocolError,
-    ProtocolSwitched, RemoteProtocolError, Request, Response, Role, State, Version,
+    ProtocolSwitched, RemoteProtocolError, Request, Response, Role, State, StatusCode, Version,
 };
 
 impl Connection {
@@ -122,13 +122,16 @@ impl Connection {
     /// Returns [`ProtocolError::Local`], leaving the connection unchanged,
     /// if HTTP input is over: [`Event::ConnectionClosed`] or
     /// [`Event::ProtocolSwitched`] was delivered, or an earlier call
-    /// returned [`ProtocolError::Remote`].
+    /// returned [`ProtocolError::Remote`]; or if body bytes held by the
+    /// caller have not been handed over.
     // Inlined so the event is built in the caller's frame, not copied out.
     #[inline(always)]
     pub fn next_event(&mut self) -> Result<NextEvent<'_>, ProtocolError> {
         self.check_receiving()?;
         // Held bytes precede the buffer, so polling it first would reorder the body.
-        debug_assert_eq!(self.held, 0, "hand over held body bytes first");
+        if self.held != 0 {
+            return Err(local("held body bytes must be handed over first").into());
+        }
         // No event borrows the buffer any more, so a drained one can shrink.
         self.input.release_if_empty(self.limits.max_head_bytes);
         Ok(match self.next_event_inner() {
@@ -214,7 +217,9 @@ impl Connection {
             State::Done | State::MustClose => {
                 if self.discards_input() {
                     self.input.consume(self.input.as_slice().len());
-                } else if self.role == Role::Server && !only_empty_lines(self.input.as_slice()) {
+                } else if self.role == Role::Server
+                    && !only_empty_lines(lines_so_far(self.input.as_slice(), self.eof))
+                {
                     // Pipelined bytes wait for the local response to end;
                     // empty lines before a request are not one.
                     return Ok(Polled::NeedResponse);
@@ -306,14 +311,14 @@ impl Connection {
             return Err(remote(
                 ErrorKind::TooLarge,
                 "HTTP trailers exceed max_head_bytes",
-                Some(400),
+                Some(StatusCode::BAD_REQUEST),
             ));
         }
         // RFC 9112 Section 3: a request line too long to parse is a 414.
         let status = if start_line_unfinished(self.section()) {
-            414
+            StatusCode::URI_TOO_LONG
         } else {
-            431
+            StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE
         };
         Err(remote(
             ErrorKind::TooLarge,
@@ -324,11 +329,13 @@ impl Connection {
 
     fn accept_request(&mut self, mut request: Request) -> Result<Polled, RemoteProtocolError> {
         let version = request.http_version;
+        self.cycle.request_version = Some(version);
+        self.peer_version = Some(version);
         if !valid_request_target(request.method.as_bytes(), &request.target) {
             return Err(remote(
                 ErrorKind::Malformed,
                 "invalid request target",
-                Some(400),
+                Some(StatusCode::BAD_REQUEST),
             ));
         }
         let fields = Fields::scan(&request.headers);
@@ -336,7 +343,7 @@ impl Connection {
             return Err(remote(
                 ErrorKind::Malformed,
                 "request has a missing, duplicate, or invalid Host field",
-                Some(400),
+                Some(StatusCode::BAD_REQUEST),
             ));
         }
         let framing = fields.framing(version, false)?;
@@ -344,7 +351,7 @@ impl Connection {
             return Err(remote(
                 ErrorKind::Framing,
                 "CONNECT and TRACE requests cannot carry content",
-                Some(400),
+                Some(StatusCode::BAD_REQUEST),
             ));
         }
         let upgrades = if version == Version::Http11 && fields.upgrade {
@@ -354,7 +361,6 @@ impl Connection {
         };
         self.advance_peer(request_event(&request.method, &upgrades))?;
         self.record_request(&request.method, version, &fields, framing, upgrades);
-        self.peer_version = Some(version);
         self.cycle.reader = reader(framing);
         request.content_length = framing.length();
         Ok(Polled::Event(Event::Request(request)))
@@ -419,7 +425,7 @@ impl Connection {
                     return Err(remote(
                         ErrorKind::Framing,
                         "chunk data is not followed by CRLF",
-                        Some(400),
+                        Some(StatusCode::BAD_REQUEST),
                     ));
                 }
                 self.input.consume(2);
@@ -454,7 +460,7 @@ impl Connection {
             return Err(remote(
                 ErrorKind::TooLarge,
                 "chunk line exceeds max_head_bytes",
-                Some(400),
+                Some(StatusCode::BAD_REQUEST),
             ));
         }
         let Some(end) = end else {
@@ -471,8 +477,13 @@ impl Connection {
         } else {
             line
         };
-        let size = parse_chunk_header(size_line)
-            .ok_or_else(|| remote(ErrorKind::Framing, "invalid chunk size", Some(400)))?;
+        let size = parse_chunk_header(size_line).ok_or_else(|| {
+            remote(
+                ErrorKind::Framing,
+                "invalid chunk size",
+                Some(StatusCode::BAD_REQUEST),
+            )
+        })?;
         // RFC 9112 Section 7.1.1: bound extension bytes across the whole
         // message, not only within one chunk-size line.
         let digits = line
@@ -484,7 +495,7 @@ impl Connection {
             return Err(remote(
                 ErrorKind::TooLarge,
                 "chunk extensions exceed max_head_bytes",
-                Some(400),
+                Some(StatusCode::BAD_REQUEST),
             ));
         }
         self.input.consume(end);
@@ -556,7 +567,7 @@ impl Connection {
         chunk_end: bool,
     ) -> Result<Polled, RemoteProtocolError> {
         self.advance_peer(StateEvent::Data)?;
-        self.cycle.waiting_for_continue = false;
+        self.cycle.expect.proceed();
         Ok(Polled::Data {
             count,
             chunk_start,
@@ -570,7 +581,7 @@ impl Connection {
         self.end_reuse_on_unsolicited_bytes();
         self.cycle.reader = Reader::Head;
         // A request that ended has nothing left to send after 100 Continue.
-        self.cycle.waiting_for_continue = false;
+        self.cycle.expect.proceed();
         self.finish_cycle();
         Ok(Polled::Event(Event::EndOfMessage(EndOfMessage {
             trailers,
@@ -599,7 +610,11 @@ impl Connection {
 
     fn need_data_or_eof(&mut self, message: &str) -> Result<Polled, RemoteProtocolError> {
         if self.eof {
-            Err(remote(ErrorKind::Truncated, message, Some(400)))
+            Err(remote(
+                ErrorKind::Truncated,
+                message,
+                Some(StatusCode::BAD_REQUEST),
+            ))
         } else {
             Ok(Polled::NeedData)
         }

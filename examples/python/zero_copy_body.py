@@ -51,7 +51,9 @@ def send_file_region(transport: socket.socket, region: FileRegion) -> None:
 
 
 # --8<-- [start:recv]
-def next_event(connection: h11r.Connection, transport: socket.socket) -> object:
+def next_event(
+    connection: h11r.Connection, transport: socket.socket
+) -> h11r.Event | h11r.ReceiveStatus:
     while True:
         event = connection.next_event()
         if event is h11r.NEED_DATA:

@@ -2,6 +2,94 @@
 
 User-visible changes to h11r are recorded here.
 
+## [Unreleased]
+
+### Added
+
+- Python: `h11r.Event`, the union of the event classes, names what
+  `next_event()` returns other than a wait, for annotations such as
+  `-> h11r.Event | h11r.ReceiveStatus` and for
+  `isinstance(event, h11r.Event)`, which is false for `NEED_DATA` and
+  `NEED_RESPONSE`.
+
+### Changed
+
+- Python: the type stubs give `http_version` on `Request`,
+  `InformationalResponse` and `Response`, and `Connection.peer_http_version`,
+  as `Literal[b"1.0", b"1.1"]` instead of `bytes`, so a type checker knows a
+  `match` on both values is exhaustive.
+
+- **Breaking:** Python: `Headers.index()` and `Headers.count()` take the
+  pair positionally only, as `tuple.index()` and `tuple.count()` do and as
+  the type stub already said; the runtime had also accepted `pair=`.
+- **Breaking:** Rust: `Connection::new(role)` takes only the role and uses
+  the default limits; `.limits(limits)` sets others, chained like
+  `.lenient()`. `Limits::new(head, headers)` is replaced by named setters,
+  `Limits::default().with_max_head_bytes(n)?` and
+  `.with_max_header_count(n)?`, which change one limit and keep the other,
+  so the two can no longer be swapped. Each still rejects zero with
+  `InvalidLimits`. Python's `Connection(role, max_head_bytes=...,
+  max_header_count=...)` is unchanged.
+- **Breaking:** Rust: `Connection::send_data_framing(length)` is the one
+  zero-copy send: it records `length` body bytes as sent and returns a
+  `DataFraming` whose `prefix` and `suffix` the caller writes around them,
+  so the body may be any bytes the caller writes itself, such as a file.
+  `send_data_parts` and `DataParts`, which required the body as one
+  in-memory value and handed it back, are removed. `DataFraming` is
+  `#[must_use]`, since dropping it leaves a body recorded as sent without its
+  framing. Python's `send_data` and `send_data_parts` are unchanged.
+- **Breaking:** Rust: `suggested_status_code()` on `ProtocolError` and
+  `RemoteProtocolError` returns `Option<StatusCode>` instead of
+  `Option<u16>`, so a server passes it to `Response::new` without a
+  conversion. Python's `suggested_status_code` is still an `int` or `None`.
+- Rust: `Debug` output shows bytes as byte strings escaped once, such as
+  `Method(b"GET")`, `target: b"/items?q=1"` and
+  `[(b"Host", b"example.test")]`, instead of lists of numbers for `Method`,
+  the request target, the reason phrase, `Data`, `ProtocolSwitched` and the
+  receive buffer, and instead of escaping twice for `Headers` and
+  `DataPrefix`.
+- Rust: `Headers::get_all` takes a name of any `impl AsRef<[u8]>` type, as
+  `push` does, so `get_all("accept")` compiles, and the values it yields
+  borrow only from the headers, so a function can return a value found by
+  a temporary name.
+
+### Fixed
+
+- Python: on free-threaded CPython, threads that free h11r events at the same
+  time no longer contend on the reference count of the event's type, which
+  had made a server loop slower on 8 threads than on 4. The extension's types
+  are made immortal when h11r is imported, so they are never freed.
+- A large `max_header_count` no longer makes parsing allocate a slot for
+  every allowed field: a limit such as `usize::MAX` (Python: `2**63`)
+  panicked with a capacity overflow (Python: `PanicException`), and a limit
+  in the millions allocated hundreds of megabytes per parse. Slots are now
+  sized by the section, and the limit fails at the same field count.
+- A server frames a response with `Transfer-Encoding: chunked` only when the
+  current exchange's request parsed as HTTP/1.1 (RFC 9112 Section 6.1),
+  instead of whenever an earlier request on the connection had: a response to
+  a request rejected as HTTP/1.0, to a request whose head failed to parse, or
+  sent before the next request arrived, such as a `408`, now ends by closing
+  the connection. `peer_http_version` likewise reports the version of a
+  request rejected after its head parsed.
+- A server connection treats a buffered CR after a request the same way
+  whether or not the LF that ends the empty line has arrived, so polling
+  reports `NEED_DATA` either way. A client that reaches EOF holding a CR
+  after a complete response reports `ErrorKind.UNEXPECTED`, bytes that
+  answer no request, rather than a truncated head.
+- A client that sent `Expect: 100-continue` with `Upgrade` accepts a `101`
+  that no `100 Continue` preceded, whether or not it has started its
+  content, then sends the rest of its request before switching, and
+  `client_is_waiting_for_100_continue` turns false once the `101` arrives. RFC 9110
+  Section 7.8 obliges the server to send the `100`, but asks nothing of the
+  client, and Go and h11 accept such a `101`. A server still refuses to send
+  that `101` before a `100 Continue`, even after the content arrived, and
+  the error now says so instead of reporting an invalid `101`.
+- Sending empty body data no longer ends `client_is_waiting_for_100_continue`,
+  since it sends nothing.
+- Rust: `next_event()` while body bytes held with the hidden zero-copy API
+  are still unhanded returns `ProtocolError::Local` instead of returning
+  later bytes as the start of the body in release builds.
+
 ## [0.5.0] - 2026-12-02
 
 The receive API is redesigned: what `next_event()` returns is either an event

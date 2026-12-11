@@ -1,5 +1,6 @@
 //! Ordered header and trailer fields.
 
+use crate::Escaped;
 use crate::wire::{valid_name, valid_value};
 use std::{
     fmt,
@@ -21,7 +22,7 @@ use std::{
 /// let mut headers = Headers::from([("Host", "example.test"), ("Accept", "*/*")]);
 /// headers.push("accept", "text/html");
 /// assert_eq!(headers.len(), 3);
-/// assert_eq!(headers.get_all(b"ACCEPT").collect::<Vec<_>>(), [b"*/*".as_slice(), b"text/html"]);
+/// assert_eq!(headers.get_all("ACCEPT").collect::<Vec<_>>(), [b"*/*".as_slice(), b"text/html"]);
 /// ```
 #[derive(Clone)]
 pub struct Headers {
@@ -104,10 +105,11 @@ impl Headers {
     }
 
     /// Iterates over the values of every field named `name`, compared
-    /// ASCII case-insensitively, in order.
-    pub fn get_all<'a>(&'a self, name: &'a [u8]) -> impl Iterator<Item = &'a [u8]> {
+    /// ASCII case-insensitively, in order. The values borrow only from the
+    /// headers, not from `name`.
+    pub fn get_all(&self, name: impl AsRef<[u8]>) -> impl Iterator<Item = &[u8]> {
         self.iter()
-            .filter(move |(field, _)| field.eq_ignore_ascii_case(name))
+            .filter(move |(field, _)| field.eq_ignore_ascii_case(name.as_ref()))
             .map(|(_, value)| value)
     }
 
@@ -146,14 +148,7 @@ impl Hash for Headers {
 
 impl fmt::Debug for Headers {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_list()
-            .entries(self.iter().map(|(name, value)| {
-                (
-                    format!("{}", name.escape_ascii()),
-                    format!("{}", value.escape_ascii()),
-                )
-            }))
-            .finish()
+        self.iter().fmt(f)
     }
 }
 
@@ -189,7 +184,7 @@ impl<'a> IntoIterator for &'a Headers {
 }
 
 /// Iterator over the `(name, value)` pairs of [`Headers`].
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct HeadersIter<'a> {
     bytes: &'a [u8],
     fields: slice::Iter<'a, (Range<usize>, Range<usize>)>,
@@ -209,6 +204,18 @@ impl<'a> Iterator for HeadersIter<'a> {
 }
 
 impl ExactSizeIterator for HeadersIter<'_> {}
+
+/// Lists the remaining fields.
+impl fmt::Debug for HeadersIter<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_list()
+            .entries(
+                self.clone()
+                    .map(|(name, value)| (Escaped(name), Escaped(value))),
+            )
+            .finish()
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -230,8 +237,19 @@ mod tests {
         );
         assert_eq!(
             format!("{headers:?}"),
-            r#"[("A", ""), ("Cc", "dd"), ("E", "f")]"#
+            r#"[(b"A", b""), (b"Cc", b"dd"), (b"E", b"f")]"#
         );
+    }
+
+    #[test]
+    fn a_value_found_by_a_temporary_name_outlives_the_name() {
+        fn first<'h>(headers: &'h Headers, name: &str) -> Option<&'h [u8]> {
+            headers.get_all(name.to_ascii_lowercase().as_bytes()).next()
+        }
+
+        let headers = Headers::from([("Accept", "*/*")]);
+
+        assert_eq!(first(&headers, "ACCEPT"), Some(b"*/*".as_slice()));
     }
 
     #[test]

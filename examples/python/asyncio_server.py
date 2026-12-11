@@ -47,7 +47,7 @@ class AsyncHTTPConnection:
         self.protocol = h11r.Connection(h11r.Role.SERVER)
 
     # --8<-- [start:next_event]
-    async def next_event(self) -> object:
+    async def next_event(self) -> h11r.Event | h11r.ReceiveStatus:
         """Return the next event, reading only when h11r requests bytes."""
         while True:
             # A single TCP read can contain several HTTP events or pipelined

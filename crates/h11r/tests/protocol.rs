@@ -2,7 +2,7 @@ use h11r::{
     Connection, Data, EndOfMessage, Event, Headers, Limits, NextEvent, ProtocolSwitched, Request,
     Response, Role, State, Version,
 };
-use h11r::{ErrorKind, LocalProtocolError, Method, ProtocolError, StatusCode};
+use h11r::{ErrorKind, InvalidLimits, LocalProtocolError, Method, ProtocolError, StatusCode};
 
 fn headers<const COUNT: usize>(fields: [(&[u8], &[u8]); COUNT]) -> Headers {
     Headers::from(fields)
@@ -84,7 +84,7 @@ fn public_states_follow_a_complete_reusable_exchange() {
     // RFC 9112 Sections 2.1 and 9.3:
     // https://www.rfc-editor.org/rfc/rfc9112.html#section-2.1
     // https://www.rfc-editor.org/rfc/rfc9112.html#section-9.3
-    let mut server = Connection::new(Role::Server, Limits::default());
+    let mut server = Connection::new(Role::Server);
     assert_eq!(
         (server.local_state(), server.peer_state()),
         (State::Idle, State::Idle)
@@ -120,7 +120,7 @@ fn segmented_request_preserves_headers_and_content_length_body() {
     // RFC 9112 Sections 2.2 and 6.3:
     // https://www.rfc-editor.org/rfc/rfc9112.html#section-2.2
     // https://www.rfc-editor.org/rfc/rfc9112.html#section-6.3
-    let mut server = Connection::new(Role::Server, Limits::default());
+    let mut server = Connection::new(Role::Server);
     for part in [
         b"POST /items HTTP/1.1\r\nHost: ex".as_slice(),
         b"ample.test\r\nX-Tag: one\r\nX-Tag: two\r\nContent-Length: 5\r\n\r\nhe",
@@ -161,7 +161,7 @@ fn incomplete_invalid_heads_have_one_error_across_transport_splits() {
     let cases = [b"\n~\x8a".as_slice(), b"\r\nHTTP/X".as_slice()];
     for wire in cases {
         let run = |chunk_size: usize| {
-            let mut client = Connection::new(Role::Client, Limits::default());
+            let mut client = Connection::new(Role::Client);
             client
                 .send_request(Request::new(
                     Method::GET,
@@ -188,7 +188,7 @@ fn chunked_body_reports_chunk_boundaries_and_trailers() {
     // RFC 9112 Sections 7.1 and 7.1.2:
     // https://www.rfc-editor.org/rfc/rfc9112.html#section-7.1
     // https://www.rfc-editor.org/rfc/rfc9112.html#section-7.1.2
-    let mut server = Connection::new(Role::Server, Limits::default());
+    let mut server = Connection::new(Role::Server);
     server
         .receive_data(
             b"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\nDigest: ok\r\n\r\n",
@@ -209,8 +209,12 @@ fn head_limit_also_bounds_incomplete_chunk_size_lines() {
     // Chunk extensions are unbounded protocol syntax, so the field-section
     // byte budget also caps an incomplete chunk-size control line.
     // https://www.rfc-editor.org/rfc/rfc9112.html#section-7.1.1
-    let limits = Limits::new(64, 8).unwrap();
-    let mut chunked = Connection::new(Role::Server, limits);
+    let limits = Limits::default()
+        .with_max_head_bytes(64)
+        .unwrap()
+        .with_max_header_count(8)
+        .unwrap();
+    let mut chunked = Connection::new(Role::Server).limits(limits);
     chunked
         .receive_data(b"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n")
         .unwrap();
@@ -232,7 +236,7 @@ fn head_limit_also_bounds_incomplete_chunk_size_lines() {
     );
     assert!(matches!(events.last(), Some(Received::EndOfMessage { .. })));
 
-    let mut oversized_chunk = Connection::new(Role::Server, limits);
+    let mut oversized_chunk = Connection::new(Role::Server).limits(limits);
     oversized_chunk
         .receive_data(b"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n")
         .unwrap();
@@ -240,7 +244,10 @@ fn head_limit_also_bounds_incomplete_chunk_size_lines() {
     oversized_chunk.receive_data(&[b'1'; 65]).unwrap();
     let error = oversized_chunk.next_event().unwrap_err();
     assert_eq!(
-        (error.kind(), error.suggested_status_code()),
+        (
+            error.kind(),
+            error.suggested_status_code().map(StatusCode::as_u16)
+        ),
         (Some(ErrorKind::TooLarge), Some(400))
     );
 }
@@ -252,12 +259,20 @@ fn independent_inbound_limits_are_segmentation_invariant() {
     // https://www.rfc-editor.org/rfc/rfc9112.html#section-2.2
     let cases = [
         (
-            Limits::new(24, 10).unwrap(),
+            Limits::default()
+                .with_max_head_bytes(24)
+                .unwrap()
+                .with_max_header_count(10)
+                .unwrap(),
             b"GET / HTTP/1.1\r\nHost: example.test\r\n\r\n".as_slice(),
             431,
         ),
         (
-            Limits::new(128, 1).unwrap(),
+            Limits::default()
+                .with_max_head_bytes(128)
+                .unwrap()
+                .with_max_header_count(1)
+                .unwrap(),
             b"GET / HTTP/1.1\r\nHost: x\r\nX: y\r\n\r\n",
             431,
         ),
@@ -265,7 +280,7 @@ fn independent_inbound_limits_are_segmentation_invariant() {
 
     for (limits, wire, status) in cases {
         for split in 0..=wire.len() {
-            let mut connection = Connection::new(Role::Server, limits);
+            let mut connection = Connection::new(Role::Server).limits(limits);
             if split > 0 {
                 connection.receive_data(&wire[..split]).unwrap();
             }
@@ -274,7 +289,10 @@ fn independent_inbound_limits_are_segmentation_invariant() {
             }
             let error = connection.next_event().unwrap_err();
             assert_eq!(
-                (error.kind(), error.suggested_status_code()),
+                (
+                    error.kind(),
+                    error.suggested_status_code().map(StatusCode::as_u16)
+                ),
                 (Some(ErrorKind::TooLarge), Some(status)),
                 "status={status}, split={split}"
             );
@@ -282,7 +300,13 @@ fn independent_inbound_limits_are_segmentation_invariant() {
         }
     }
 
-    let mut client = Connection::new(Role::Client, Limits::new(8, 10).unwrap());
+    let mut client = Connection::new(Role::Client).limits(
+        Limits::default()
+            .with_max_head_bytes(8)
+            .unwrap()
+            .with_max_header_count(10)
+            .unwrap(),
+    );
     client
         .send_request(Request::new(Method::GET, b"/", headers([(b"Host", b"x")])))
         .unwrap();
@@ -290,7 +314,10 @@ fn independent_inbound_limits_are_segmentation_invariant() {
     client.receive_data(b"HTTP/1.1 200 OK\r\n\r\n").unwrap();
     let error = client.next_event().unwrap_err();
     assert_eq!(
-        (error.kind(), error.suggested_status_code()),
+        (
+            error.kind(),
+            error.suggested_status_code().map(StatusCode::as_u16)
+        ),
         (Some(ErrorKind::TooLarge), None)
     );
 }
@@ -300,7 +327,7 @@ fn send_framing_and_end_of_message_are_explicit() {
     // RFC 9112 Sections 6.3 and 7.1:
     // https://www.rfc-editor.org/rfc/rfc9112.html#section-6.3
     // https://www.rfc-editor.org/rfc/rfc9112.html#section-7.1
-    let mut client = Connection::new(Role::Client, Limits::default());
+    let mut client = Connection::new(Role::Client);
     let head = client
         .send_request(Request::new(
             Method::POST,
@@ -325,10 +352,10 @@ fn send_framing_and_end_of_message_are_explicit() {
 }
 
 #[test]
-fn data_parts_preserve_the_callers_body_object() {
-    // This is an API/performance contract, not an RFC rule: framing bytes are
-    // owned by the connection while the body object passes through unchanged.
-    let mut client = Connection::new(Role::Client, Limits::default());
+fn zero_copy_framing_surrounds_the_body_the_caller_writes() {
+    // This is an API/performance contract, not an RFC rule: the connection
+    // returns only the framing, and the caller writes the body itself.
+    let mut client = Connection::new(Role::Client);
     client
         .send_request(Request::new(
             Method::POST,
@@ -336,16 +363,19 @@ fn data_parts_preserve_the_callers_body_object() {
             headers([(b"Host", b"x"), (b"Transfer-Encoding", b"chunked")]),
         ))
         .unwrap();
-    let body = b"payload".to_vec();
-    let parts = client.send_data_parts(body).unwrap();
-    assert_eq!(&*parts.prefix, b"7\r\n");
-    assert_eq!(parts.data, b"payload");
-    assert_eq!(parts.suffix, b"\r\n");
+    let framing = client.send_data_framing(b"payload".len()).unwrap();
+    assert_eq!(
+        (framing.prefix.as_ref(), framing.suffix),
+        (b"7\r\n".as_slice(), b"\r\n".as_slice())
+    );
     for (length, size_line) in [
         (0x1_0000, b"10000\r\n".as_slice()),
         (usize::MAX, format!("{:x}\r\n", usize::MAX).as_bytes()),
     ] {
-        assert_eq!(&*client.send_data_framing(length).unwrap().0, size_line);
+        assert_eq!(
+            &*client.send_data_framing(length).unwrap().prefix,
+            size_line
+        );
     }
 }
 
@@ -355,7 +385,7 @@ fn only_status_100_clears_continue_waiting() {
     // response, or the client proceeding without waiting. A different 1xx,
     // such as 103, does not satisfy it.
     // https://www.rfc-editor.org/rfc/rfc9110.html#section-10.1.1
-    let mut client = Connection::new(Role::Client, Limits::default());
+    let mut client = Connection::new(Role::Client);
     client
         .send_request(Request::new(
             Method::POST,
@@ -397,7 +427,7 @@ fn continue_waiting_is_gated_by_the_request_http_version() {
         (Version::Http10, b"1.0".as_slice(), false),
         (Version::Http11, b"1.1".as_slice(), true),
     ] {
-        let mut client = Connection::new(Role::Client, Limits::default());
+        let mut client = Connection::new(Role::Client);
         client
             .send_request({
                 let mut head = Request::new(
@@ -423,7 +453,7 @@ fn continue_waiting_is_gated_by_the_request_http_version() {
         let mut wire = b"POST / HTTP/".to_vec();
         wire.extend_from_slice(wire_version);
         wire.extend_from_slice(b"\r\nHost: x\r\nContent-Length: 1\r\nExpect: 100-continue\r\n\r\n");
-        let mut server = Connection::new(Role::Server, Limits::default());
+        let mut server = Connection::new(Role::Server);
         server.receive_data(&wire).unwrap();
         assert!(matches!(event(&mut server), Event::Request(_)));
         assert_eq!(
@@ -439,7 +469,7 @@ fn continue_waiting_is_gated_by_the_request_http_version() {
 fn rfc_body_length_precedence_and_incomplete_eof() {
     // RFC 9112 Section 6.3 defines this ordered algorithm:
     // https://www.rfc-editor.org/rfc/rfc9112.html#section-6.3
-    let mut client = Connection::new(Role::Client, Limits::default());
+    let mut client = Connection::new(Role::Client);
     client
         .send_request(Request::new(Method::GET, b"/", headers([(b"Host", b"x")])))
         .unwrap();
@@ -449,7 +479,7 @@ fn rfc_body_length_precedence_and_incomplete_eof() {
         .unwrap();
     assert_eq!(remote_kind(&mut client), ErrorKind::Framing);
 
-    let mut close_delimited = Connection::new(Role::Client, Limits::default());
+    let mut close_delimited = Connection::new(Role::Client);
     close_delimited
         .send_request(Request::new(Method::GET, b"/", headers([(b"Host", b"x")])))
         .unwrap();
@@ -469,7 +499,7 @@ fn rfc_body_length_precedence_and_incomplete_eof() {
     ));
     assert!(!idle(&close_delimited));
 
-    let mut incomplete = Connection::new(Role::Server, Limits::default());
+    let mut incomplete = Connection::new(Role::Server);
     incomplete
         .receive_data(b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n\r\na")
         .unwrap();
@@ -492,7 +522,7 @@ fn content_length_and_no_body_response_framing_follow_the_ordered_algorithm() {
         let mut wire = b"POST / HTTP/1.1\r\nHost: x\r\n".to_vec();
         wire.extend_from_slice(fields);
         wire.extend_from_slice(b"\r\nok");
-        let mut server = Connection::new(Role::Server, Limits::default());
+        let mut server = Connection::new(Role::Server);
         server.receive_data(&wire).unwrap();
         assert!(matches!(event(&mut server), Event::Request(_)));
         assert_eq!(event(&mut server), Event::Data(data(b"ok", false, false)));
@@ -507,10 +537,14 @@ fn content_length_and_no_body_response_framing_follow_the_ordered_algorithm() {
         let mut wire = b"POST / HTTP/1.1\r\nHost: x\r\n".to_vec();
         wire.extend_from_slice(fields);
         wire.extend_from_slice(b"\r\n");
-        let mut server = Connection::new(Role::Server, Limits::default());
+        let mut server = Connection::new(Role::Server);
         server.receive_data(&wire).unwrap();
         assert_eq!(
-            server.next_event().unwrap_err().suggested_status_code(),
+            server
+                .next_event()
+                .unwrap_err()
+                .suggested_status_code()
+                .map(StatusCode::as_u16),
             Some(400)
         );
     }
@@ -521,7 +555,7 @@ fn content_length_and_no_body_response_framing_follow_the_ordered_algorithm() {
         (b"GET", 304, b"Content-Length: 8\r\n"),
         (b"GET", 304, b"Transfer-Encoding: chunked\r\n"),
     ] {
-        let mut client = Connection::new(Role::Client, Limits::default());
+        let mut client = Connection::new(Role::Client);
         client
             .send_request(Request::new(
                 Method::from_bytes(method).unwrap(),
@@ -554,7 +588,7 @@ fn request_transfer_codings_without_final_chunked_are_bad_requests() {
         (b"chunked, chunked", 400),
         (b"gzip, chunked", 501),
     ] {
-        let mut server = Connection::new(Role::Server, Limits::default());
+        let mut server = Connection::new(Role::Server);
         server
             .receive_data(
                 &[
@@ -566,7 +600,11 @@ fn request_transfer_codings_without_final_chunked_are_bad_requests() {
             )
             .unwrap();
         assert_eq!(
-            server.next_event().unwrap_err().suggested_status_code(),
+            server
+                .next_event()
+                .unwrap_err()
+                .suggested_status_code()
+                .map(StatusCode::as_u16),
             Some(status)
         );
     }
@@ -585,7 +623,7 @@ fn expect_continue_is_sent_only_when_request_content_will_follow() {
             (b"Expect", b"100-continue"),
         ]),
     ] {
-        let mut client = Connection::new(Role::Client, Limits::default());
+        let mut client = Connection::new(Role::Client);
         assert!(
             client
                 .send_request(Request::new(Method::POST, b"/", headers))
@@ -601,7 +639,7 @@ fn a_pipelined_request_waits_until_the_response_has_ended() {
     // NeedResponse wait prevents a second request from overwriting the active
     // response cycle.
     // https://www.rfc-editor.org/rfc/rfc9112.html#section-9.3.2
-    let mut server = Connection::new(Role::Server, Limits::default());
+    let mut server = Connection::new(Role::Server);
     server
         .receive_data(b"GET /1 HTTP/1.1\r\nHost: x\r\n\r\nGET /2 HTTP/1.1\r\nHost: x\r\n\r\n")
         .unwrap();
@@ -619,7 +657,7 @@ fn an_empty_line_after_a_request_is_not_a_pipelined_request() {
     // RFC 9112 Section 2.2: empty lines before a request-line are ignored,
     // so a stray CRLF after a body leaves no request waiting.
     // https://www.rfc-editor.org/rfc/rfc9112.html#section-2.2
-    let mut server = Connection::new(Role::Server, Limits::default());
+    let mut server = Connection::new(Role::Server);
     server
         .receive_data(b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 1\r\n\r\na\r\n")
         .unwrap();
@@ -628,6 +666,24 @@ fn an_empty_line_after_a_request_is_not_a_pipelined_request() {
     assert!(matches!(event(&mut server), Event::EndOfMessage(_)));
 
     assert_eq!(server.next_event().unwrap(), NextEvent::NeedData);
+}
+
+#[test]
+fn an_empty_line_split_after_its_cr_is_still_not_a_pipelined_request() {
+    let mut server = Connection::new(Role::Server);
+    server
+        .receive_data(b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 1\r\n\r\na")
+        .unwrap();
+    assert!(matches!(event(&mut server), Event::Request(_)));
+    assert!(matches!(event(&mut server), Event::Data(_)));
+    assert!(matches!(event(&mut server), Event::EndOfMessage(_)));
+
+    server.receive_data(b"\r").unwrap();
+    let after_cr = server.next_event().unwrap() == NextEvent::NeedData;
+    server.receive_data(b"\n").unwrap();
+    let after_lf = server.next_event().unwrap() == NextEvent::NeedData;
+
+    assert_eq!((after_cr, after_lf), (true, true));
 }
 
 #[test]
@@ -642,7 +698,7 @@ fn proposed_protocol_switch_waits_for_the_server_to_decide() {
         b"GET /chat HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: next-protocol\r\n\r\nprotocol"
             .as_slice(),
     ] {
-        let mut server = Connection::new(Role::Server, Limits::default());
+        let mut server = Connection::new(Role::Server);
         server.receive_data(wire).unwrap();
         assert!(matches!(event(&mut server), Event::Request(_)));
         assert!(matches!(event(&mut server), Event::EndOfMessage(_)));
@@ -657,7 +713,7 @@ fn handed_over_protocol_bytes_leave_the_buffer() {
     // RFC 9110 Section 7.8: the bytes after a 101 response belong to the
     // switched protocol, so the connection keeps none of them.
     // https://www.rfc-editor.org/rfc/rfc9110.html#section-7.8
-    let mut client = Connection::new(Role::Client, Limits::default());
+    let mut client = Connection::new(Role::Client);
     send_upgrade(&mut client).unwrap();
     client
         .receive_data(b"HTTP/1.1 101 Switching Protocols\r\nConnection: upgrade\r\nUpgrade: websocket\r\n\r\nprotocol-data")
@@ -688,7 +744,7 @@ fn upgrade_negotiation_enforces_required_headers_and_response_order() {
         headers([(b"Upgrade", b"next-protocol")]),
         headers([(b"Connection", b"Upgrade"), (b"Upgrade", b"other-protocol")]),
     ] {
-        let mut server = Connection::new(Role::Server, Limits::default());
+        let mut server = Connection::new(Role::Server);
         server
             .receive_data(
                 b"GET /chat HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: next-protocol\r\n\r\n",
@@ -712,7 +768,7 @@ fn upgrade_negotiation_enforces_required_headers_and_response_order() {
         b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: other-protocol\r\n\r\n",
         b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: next-protocol\r\n\r\n",
     ] {
-        let mut client = Connection::new(Role::Client, Limits::default());
+        let mut client = Connection::new(Role::Client);
         client.send_request(request.clone()).unwrap();
         client.end_of_message(Headers::new()).unwrap();
         client.receive_data(wire).unwrap();
@@ -724,7 +780,7 @@ fn upgrade_negotiation_enforces_required_headers_and_response_order() {
         headers([(b"Host", b"x"), (b"Upgrade", b"next-protocol")]),
         headers([(b"Host", b"x"), (b"Connection", b"Upgrade")]),
     ] {
-        let mut client = Connection::new(Role::Client, Limits::default());
+        let mut client = Connection::new(Role::Client);
         assert!(
             client
                 .send_request(Request::new(Method::GET, b"/", headers))
@@ -733,7 +789,7 @@ fn upgrade_negotiation_enforces_required_headers_and_response_order() {
         assert_eq!(client.local_state(), State::Idle);
     }
 
-    let mut server = Connection::new(Role::Server, Limits::default());
+    let mut server = Connection::new(Role::Server);
     server
         .receive_data(
             b"POST /chat HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: next-protocol\r\nExpect: 100-continue\r\nContent-Length: 1\r\n\r\n",
@@ -756,19 +812,15 @@ fn upgrade_negotiation_enforces_required_headers_and_response_order() {
 }
 
 #[test]
-fn a_client_that_sent_content_without_waiting_accepts_101_without_100() {
-    // RFC 9110 Section 10.1.1: a server MAY omit 100 Continue once it has
-    // received some or all of the content, so a client that stopped waiting
-    // accepts the 101 that follows. Until it sends content, a 101 must still
-    // follow a 100 Continue (RFC 9110 Section 7.8).
-    // https://www.rfc-editor.org/rfc/rfc9110.html#section-10.1.1
+fn a_client_accepts_101_without_100_and_sends_its_content_before_switching() {
+    // RFC 9110 Section 7.8 requires the server to send 100 Continue before
+    // 101, and Section 10.1.1 lets a client send content without waiting;
+    // neither asks the client to refuse a switch that skipped the 100, so
+    // the client accepts it, finishes its request, then switches.
+    // https://www.rfc-editor.org/rfc/rfc9110.html#section-7.8
     let switching = b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: next-protocol\r\n\r\n";
-    for (content, end, accepted, local) in [
-        (false, false, false, State::SendBody),
-        (true, false, true, State::SendBody),
-        (true, true, true, State::SwitchedProtocol),
-    ] {
-        let mut client = Connection::new(Role::Client, Limits::default());
+    for (sent, ended) in [(false, false), (true, false), (true, true)] {
+        let mut client = Connection::new(Role::Client);
         client
             .send_request(Request::new(
                 Method::POST,
@@ -782,21 +834,79 @@ fn a_client_that_sent_content_without_waiting_accepts_101_without_100() {
                 ]),
             ))
             .unwrap();
-        if content {
+        if sent {
             client.send_data(b"x").unwrap();
         }
-        if end {
+        if ended {
             client.end_of_message(Headers::new()).unwrap();
         }
         client.receive_data(switching).unwrap();
 
-        let switched = client
-            .next_event()
-            .is_ok_and(|next| matches!(next, NextEvent::Event(Event::InformationalResponse(_))));
-
-        assert_eq!(switched, accepted, "content={content} end={end}");
-        assert_eq!(client.local_state(), local);
+        assert!(
+            matches!(event(&mut client), Event::InformationalResponse(_)),
+            "sent={sent} ended={ended}"
+        );
+        // No 100 Continue follows a 101, so the client no longer waits for one.
+        assert!(!client.client_is_waiting_for_100_continue());
+        if !sent {
+            client.send_data(b"x").unwrap();
+        }
+        if !ended {
+            client.end_of_message(Headers::new()).unwrap();
+        }
+        assert_eq!(client.local_state(), State::SwitchedProtocol);
     }
+}
+
+#[test]
+fn a_server_owes_100_continue_before_101_even_after_the_content_arrived() {
+    // RFC 9110 Section 7.8: a server that receives Upgrade with a
+    // 100-continue expectation "MUST send a 100 (Continue) response before
+    // sending a 101", whatever content it has already received.
+    let mut server = Connection::new(Role::Server);
+    server
+        .receive_data(
+            b"POST /chat HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: next-protocol\r\nExpect: 100-continue\r\nContent-Length: 1\r\n\r\nx",
+        )
+        .unwrap();
+    assert!(matches!(event(&mut server), Event::Request(_)));
+    assert!(matches!(event(&mut server), Event::Data(_)));
+    assert!(matches!(event(&mut server), Event::EndOfMessage(_)));
+    let switching = Response::new(
+        StatusCode::SWITCHING_PROTOCOLS,
+        headers([(b"Connection", b"Upgrade"), (b"Upgrade", b"next-protocol")]),
+    );
+
+    let refused = server.send_informational_response(switching.clone());
+
+    assert!(refused.is_err_and(|error| error.to_string().contains("100 Continue before 101")));
+    assert_eq!(server.local_state(), State::SendResponse);
+    server
+        .send_informational_response(Response::new(StatusCode::CONTINUE, Headers::new()))
+        .unwrap();
+    assert!(server.send_informational_response(switching).is_ok());
+}
+
+#[test]
+fn an_empty_send_does_not_end_the_wait_for_100_continue() {
+    let mut client = Connection::new(Role::Client);
+    client
+        .send_request(Request::new(
+            Method::POST,
+            b"/",
+            headers([
+                (b"Host", b"x"),
+                (b"Expect", b"100-continue"),
+                (b"Content-Length", b"1"),
+            ]),
+        ))
+        .unwrap();
+
+    assert_eq!(client.send_data(b"").unwrap(), b"");
+
+    assert!(client.client_is_waiting_for_100_continue());
+    client.send_data(b"x").unwrap();
+    assert!(!client.client_is_waiting_for_100_continue());
 }
 
 #[test]
@@ -804,7 +914,7 @@ fn send_rejects_status_line_injection_and_forbidden_framing_fields() {
     // RFC 9112 Sections 4, 6.1, and 6.2 constrain status-line syntax and
     // prohibit framing fields on responses that cannot contain a body.
     // https://www.rfc-editor.org/rfc/rfc9112.html#section-4
-    let mut server = Connection::new(Role::Server, Limits::default());
+    let mut server = Connection::new(Role::Server);
     for (status, reason, headers) in [
         (200, b"OK\r\nInjected: yes".as_slice(), Headers::new()),
         (
@@ -838,7 +948,7 @@ fn http10_messages_persist_only_with_the_legacy_keep_alive_option() {
     // known length and says `keep-alive` itself, as mainstream servers do.
     // https://www.rfc-editor.org/rfc/rfc9112.html#section-9.3
     let server = |connection: &[u8]| {
-        let mut server = Connection::new(Role::Server, Limits::default());
+        let mut server = Connection::new(Role::Server);
         server
             .receive_data(&[b"GET / HTTP/1.0\r\n", connection, b"\r\n"].concat())
             .unwrap();
@@ -869,7 +979,7 @@ fn http10_messages_persist_only_with_the_legacy_keep_alive_option() {
     );
     assert_eq!(server(b"").peer_state(), State::MustClose);
 
-    let mut client = Connection::new(Role::Client, Limits::default());
+    let mut client = Connection::new(Role::Client);
     client
         .send_request(Request::new(Method::GET, b"/", headers([(b"Host", b"x")])))
         .unwrap();
@@ -887,7 +997,7 @@ fn http10_peer_never_gets_automatic_chunked_framing() {
     // RFC 9112 Section 6.1 forbids a server from sending Transfer-Encoding
     // unless the corresponding request indicates HTTP/1.1 or later.
     // https://www.rfc-editor.org/rfc/rfc9112.html#section-6.1
-    let mut server = Connection::new(Role::Server, Limits::default());
+    let mut server = Connection::new(Role::Server);
     server.receive_data(b"GET / HTTP/1.0\r\n\r\n").unwrap();
     assert!(matches!(event(&mut server), Event::Request(_)));
     assert!(matches!(event(&mut server), Event::EndOfMessage(_)));
@@ -901,7 +1011,7 @@ fn http10_peer_never_gets_automatic_chunked_framing() {
 
     // Framing is checked as for HTTP/1.1 before it is dropped, and bodyless
     // metadata only as response framing.
-    let mut server = Connection::new(Role::Server, Limits::default());
+    let mut server = Connection::new(Role::Server);
     server.receive_data(b"HEAD / HTTP/1.0\r\n\r\n").unwrap();
     assert!(matches!(event(&mut server), Event::Request(_)));
     let head = server
@@ -912,7 +1022,7 @@ fn http10_peer_never_gets_automatic_chunked_framing() {
         .unwrap();
     assert_eq!(head, b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n");
 
-    let mut server = Connection::new(Role::Server, Limits::default());
+    let mut server = Connection::new(Role::Server);
     server.receive_data(b"GET / HTTP/1.0\r\n\r\n").unwrap();
     assert!(matches!(event(&mut server), Event::Request(_)));
     assert!(
@@ -933,7 +1043,7 @@ fn responses_normalize_the_connection_close_signal() {
     // RFC 9112 Sections 9.3 and 9.6 require the wire response to communicate
     // that a connection will not persist.
     // https://www.rfc-editor.org/rfc/rfc9112.html#section-9.3
-    let mut server = Connection::new(Role::Server, Limits::default());
+    let mut server = Connection::new(Role::Server);
     server
         .receive_data(b"GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
         .unwrap();
@@ -949,7 +1059,7 @@ fn responses_normalize_the_connection_close_signal() {
         b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n"
     );
 
-    let mut early = Connection::new(Role::Server, Limits::default());
+    let mut early = Connection::new(Role::Server);
     assert_eq!(
         early
             .send_response(Response::new(
@@ -972,7 +1082,7 @@ fn request_target_forms_round_trip() {
         (b"CONNECT", b"example.test:443"),
         (b"OPTIONS", b"*"),
     ] {
-        let mut client = Connection::new(Role::Client, Limits::default());
+        let mut client = Connection::new(Role::Client);
         let wire = client
             .send_request(Request::new(
                 Method::from_bytes(method).unwrap(),
@@ -980,7 +1090,7 @@ fn request_target_forms_round_trip() {
                 headers([(b"Host", b"example.test")]),
             ))
             .unwrap_or_else(|error| panic!("request target {target:?}: {error}"));
-        let mut server = Connection::new(Role::Server, Limits::default());
+        let mut server = Connection::new(Role::Server);
         server.receive_data(&wire).unwrap();
         let Event::Request(request) = event(&mut server) else {
             panic!("expected request")
@@ -999,7 +1109,7 @@ fn request_target_rejects_bytes_outside_its_field_boundary() {
         b"/bad\x7f",
         b"/bad\xff",
     ] {
-        let mut client = Connection::new(Role::Client, Limits::default());
+        let mut client = Connection::new(Role::Client);
         let result = client.send_request(Request::new(
             Method::GET,
             target.to_vec(),
@@ -1025,7 +1135,7 @@ fn host_field_uses_uri_host_and_optional_port_grammar() {
         b"[v1.fe80::a+b]",
         b"ex%41mple.test",
     ] {
-        let mut client = Connection::new(Role::Client, Limits::default());
+        let mut client = Connection::new(Role::Client);
         client
             .send_request(Request::new(Method::GET, b"/", headers([(b"Host", host)])))
             .unwrap_or_else(|error| panic!("valid Host {host:?}: {error}"));
@@ -1044,7 +1154,7 @@ fn host_field_uses_uri_host_and_optional_port_grammar() {
         b"ex%4",
         b"ex%zzmple.test",
     ] {
-        let mut client = Connection::new(Role::Client, Limits::default());
+        let mut client = Connection::new(Role::Client);
         assert!(
             client
                 .send_request(Request::new(Method::GET, b"/", headers([(b"Host", host)])))
@@ -1055,10 +1165,14 @@ fn host_field_uses_uri_host_and_optional_port_grammar() {
         let mut wire = b"GET / HTTP/1.1\r\nHost: ".to_vec();
         wire.extend_from_slice(host);
         wire.extend_from_slice(b"\r\n\r\n");
-        let mut server = Connection::new(Role::Server, Limits::default());
+        let mut server = Connection::new(Role::Server);
         server.receive_data(&wire).unwrap();
         assert_eq!(
-            server.next_event().unwrap_err().suggested_status_code(),
+            server
+                .next_event()
+                .unwrap_err()
+                .suggested_status_code()
+                .map(StatusCode::as_u16),
             Some(400),
             "peer Host {host:?}"
         );
@@ -1068,10 +1182,14 @@ fn host_field_uses_uri_host_and_optional_port_grammar() {
         b"GET / HTTP/1.1\r\n\r\n".as_slice(),
         b"GET / HTTP/1.0\r\nHost: one\r\nHost: two\r\n\r\n",
     ] {
-        let mut server = Connection::new(Role::Server, Limits::default());
+        let mut server = Connection::new(Role::Server);
         server.receive_data(wire).unwrap();
         assert_eq!(
-            server.next_event().unwrap_err().suggested_status_code(),
+            server
+                .next_event()
+                .unwrap_err()
+                .suggested_status_code()
+                .map(StatusCode::as_u16),
             Some(400)
         );
     }
@@ -1089,7 +1207,7 @@ fn token_field_value_and_reason_phrase_have_distinct_octet_grammars() {
         let field_value = matches!(byte, b'!'..=b'~' | 0x80..=0xff);
         let reason_phrase = matches!(byte, b'\t' | b' '..=b'~' | 0x80..=0xff);
 
-        let mut with_name = Connection::new(Role::Client, Limits::default());
+        let mut with_name = Connection::new(Role::Client);
         assert_eq!(
             with_name
                 .send_request(Request::new(
@@ -1102,7 +1220,7 @@ fn token_field_value_and_reason_phrase_have_distinct_octet_grammars() {
             "header name byte 0x{byte:02x}"
         );
 
-        let mut with_value = Connection::new(Role::Client, Limits::default());
+        let mut with_value = Connection::new(Role::Client);
         assert_eq!(
             with_value
                 .send_request(Request::new(
@@ -1115,7 +1233,7 @@ fn token_field_value_and_reason_phrase_have_distinct_octet_grammars() {
             "header value byte 0x{byte:02x}"
         );
 
-        let mut with_reason = Connection::new(Role::Server, Limits::default());
+        let mut with_reason = Connection::new(Role::Server);
         assert_eq!(
             with_reason
                 .send_response({
@@ -1128,7 +1246,7 @@ fn token_field_value_and_reason_phrase_have_distinct_octet_grammars() {
             "reason phrase byte 0x{byte:02x}"
         );
 
-        let mut from_peer = Connection::new(Role::Client, Limits::default());
+        let mut from_peer = Connection::new(Role::Client);
         from_peer
             .send_request(Request::new(Method::GET, b"/", headers([(b"Host", b"x")])))
             .unwrap();
@@ -1157,7 +1275,7 @@ fn token_field_value_and_reason_phrase_have_distinct_octet_grammars() {
     }
 
     for value in [b" leading".as_slice(), b"trailing ", b"\tboth\t"] {
-        let mut client = Connection::new(Role::Client, Limits::default());
+        let mut client = Connection::new(Role::Client);
         assert!(
             client
                 .send_request(Request::new(
@@ -1184,7 +1302,7 @@ fn chunk_extensions_are_ignored_only_after_validating_their_grammar() {
     ] {
         let mut wire = prefix.to_vec();
         wire.extend_from_slice(body);
-        let mut server = Connection::new(Role::Server, Limits::default());
+        let mut server = Connection::new(Role::Server);
         server.receive_data(&wire).unwrap();
         assert!(matches!(event(&mut server), Event::Request(_)));
         assert!(matches!(event(&mut server), Event::Data(_)));
@@ -1205,7 +1323,7 @@ fn chunk_extensions_are_ignored_only_after_validating_their_grammar() {
     ] {
         let mut wire = prefix.to_vec();
         wire.extend_from_slice(line);
-        let mut server = Connection::new(Role::Server, Limits::default());
+        let mut server = Connection::new(Role::Server);
         server.receive_data(&wire).unwrap();
         assert!(matches!(event(&mut server), Event::Request(_)));
         assert_eq!(
@@ -1221,7 +1339,7 @@ fn trailer_field_lines_exclude_ows_from_the_parsed_value() {
     // RFC 9112 Sections 5.1 and 7.1.2 apply the same field-line parser to
     // headers and trailers. Leading and trailing OWS is not part of the value.
     // https://www.rfc-editor.org/rfc/rfc9112.html#section-7.1.2
-    let mut server = Connection::new(Role::Server, Limits::default());
+    let mut server = Connection::new(Role::Server);
     server
         .receive_data(
             b"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nX-Test:\t value \t\r\n\r\n",
@@ -1252,7 +1370,7 @@ fn sender_rejects_core_fields_that_cannot_be_trailers() {
         b"Expect",
         b"TE",
     ] {
-        let mut client = Connection::new(Role::Client, Limits::default());
+        let mut client = Connection::new(Role::Client);
         client
             .send_request(Request::new(
                 Method::POST,
@@ -1274,7 +1392,8 @@ fn response_obs_fold_is_normalized_but_request_obs_fold_is_rejected() {
     // response to replace it with SP. A server may reject obs-fold in a request;
     // this engine chooses that strict alternative.
     // https://www.rfc-editor.org/rfc/rfc9112.html#section-5.2
-    let mut client = Connection::new(Role::Client, Limits::new(65536, 1).unwrap());
+    let mut client =
+        Connection::new(Role::Client).limits(Limits::default().with_max_header_count(1).unwrap());
     client
         .send_request(Request::new(Method::GET, b"/", headers([(b"Host", b"x")])))
         .unwrap();
@@ -1287,7 +1406,7 @@ fn response_obs_fold_is_normalized_but_request_obs_fold_is_rejected() {
     };
     assert_eq!(response.headers, headers([(b"X-Test", b"one two")]));
 
-    let mut first_line = Connection::new(Role::Client, Limits::default());
+    let mut first_line = Connection::new(Role::Client);
     first_line
         .send_request(Request::new(Method::GET, b"/", headers([(b"Host", b"x")])))
         .unwrap();
@@ -1297,7 +1416,8 @@ fn response_obs_fold_is_normalized_but_request_obs_fold_is_rejected() {
         .unwrap();
     assert_eq!(remote_kind(&mut first_line), ErrorKind::Malformed);
 
-    let mut trailers = Connection::new(Role::Client, Limits::new(65536, 1).unwrap());
+    let mut trailers =
+        Connection::new(Role::Client).limits(Limits::default().with_max_header_count(1).unwrap());
     trailers
         .send_request(Request::new(Method::GET, b"/", headers([(b"Host", b"x")])))
         .unwrap();
@@ -1315,12 +1435,16 @@ fn response_obs_fold_is_normalized_but_request_obs_fold_is_rejected() {
         })
     );
 
-    let mut server = Connection::new(Role::Server, Limits::default());
+    let mut server = Connection::new(Role::Server);
     server
         .receive_data(b"GET / HTTP/1.1\r\nHost: x\r\nX-Test: one\r\n two\r\n\r\n")
         .unwrap();
     assert_eq!(
-        server.next_event().unwrap_err().suggested_status_code(),
+        server
+            .next_event()
+            .unwrap_err()
+            .suggested_status_code()
+            .map(StatusCode::as_u16),
         Some(400)
     );
 }
@@ -1332,14 +1456,14 @@ fn parser_accepted_leading_empty_lines_are_segmentation_invariant() {
     // preserve that decision across transport segmentation.
     // https://www.rfc-editor.org/rfc/rfc9112.html#section-2.2
     fn outcome<'a>(parts: impl IntoIterator<Item = &'a [u8]>) -> Result<(), Option<u16>> {
-        let mut server = Connection::new(Role::Server, Limits::default());
+        let mut server = Connection::new(Role::Server);
         for part in parts {
             server.receive_data(part).unwrap();
             match server.next_event() {
                 Ok(NextEvent::NeedData) => {}
                 Ok(NextEvent::Event(Event::Request(_))) => return Ok(()),
                 Ok(other) => panic!("unexpected result: {other:?}"),
-                Err(error) => return Err(error.suggested_status_code()),
+                Err(error) => return Err(error.suggested_status_code().map(StatusCode::as_u16)),
             }
         }
         panic!("request outcome remained incomplete")
@@ -1365,11 +1489,11 @@ fn parser_accepted_lf_is_preserved_for_heads_and_trailers() {
     // RFC 9112 Section 2.2 permits recipients to recognize LF as a line ending.
     // This engine follows httparse for heads and trailer field sections.
     // https://www.rfc-editor.org/rfc/rfc9112.html#section-2.2
-    let mut server = Connection::new(Role::Server, Limits::default());
+    let mut server = Connection::new(Role::Server);
     server.receive_data(b"GET / HTTP/1.1\nHost: x\n\n").unwrap();
     assert!(matches!(event(&mut server), Event::Request(_)));
 
-    let mut client = Connection::new(Role::Client, Limits::default());
+    let mut client = Connection::new(Role::Client);
     client
         .send_request(Request::new(Method::GET, b"/", headers([(b"Host", b"x")])))
         .unwrap();
@@ -1383,7 +1507,7 @@ fn parser_accepted_lf_is_preserved_for_heads_and_trailers() {
     assert_eq!(response.reason, b"All Good");
     assert_eq!(response.headers, headers([(b"X-Test", b"one two")]));
 
-    let mut trailers = Connection::new(Role::Server, Limits::default());
+    let mut trailers = Connection::new(Role::Server);
     trailers
         .receive_data(
             b"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nX-Test: y\n\n",
@@ -1404,7 +1528,7 @@ fn connection_close_disables_reuse_when_sent_by_either_actor() {
     // messages, not merely of bytes received by one endpoint. Exercise the
     // same Connection option through both public send paths.
     // https://www.rfc-editor.org/rfc/rfc9112.html#section-9.3
-    let mut client = Connection::new(Role::Client, Limits::default());
+    let mut client = Connection::new(Role::Client);
     client
         .send_request(Request::new(
             Method::GET,
@@ -1421,7 +1545,7 @@ fn connection_close_disables_reuse_when_sent_by_either_actor() {
     assert_eq!(client.local_state(), State::MustClose);
     assert!(!idle(&client));
 
-    let mut server = Connection::new(Role::Server, Limits::default());
+    let mut server = Connection::new(Role::Server);
     server
         .receive_data(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
         .unwrap();
@@ -1444,13 +1568,13 @@ fn transfer_encoding_is_gated_by_the_peer_http_version() {
     // framing and forbids sending it to a peer known only to speak HTTP/1.0.
     // Cover both directions and both local/remote paths as one version gate.
     // https://www.rfc-editor.org/rfc/rfc9112.html#section-6.1
-    let mut inbound_request = Connection::new(Role::Server, Limits::default());
+    let mut inbound_request = Connection::new(Role::Server);
     inbound_request
         .receive_data(b"POST / HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n")
         .unwrap();
     assert_eq!(remote_kind(&mut inbound_request), ErrorKind::Framing);
 
-    let mut inbound_response = Connection::new(Role::Client, Limits::default());
+    let mut inbound_response = Connection::new(Role::Client);
     inbound_response
         .send_request(Request::new(Method::GET, b"/", headers([(b"Host", b"x")])))
         .unwrap();
@@ -1460,7 +1584,7 @@ fn transfer_encoding_is_gated_by_the_peer_http_version() {
         .unwrap();
     assert_eq!(remote_kind(&mut inbound_response), ErrorKind::Framing);
 
-    let mut outbound_request = Connection::new(Role::Client, Limits::default());
+    let mut outbound_request = Connection::new(Role::Client);
     assert!(
         outbound_request
             .send_request({
@@ -1476,7 +1600,7 @@ fn transfer_encoding_is_gated_by_the_peer_http_version() {
     );
     assert_eq!(outbound_request.local_state(), State::Idle);
 
-    let mut outbound_response = Connection::new(Role::Server, Limits::default());
+    let mut outbound_response = Connection::new(Role::Server);
     outbound_response
         .receive_data(b"GET / HTTP/1.0\r\n\r\n")
         .unwrap();
@@ -1505,7 +1629,7 @@ fn transfer_encoding_is_gated_by_the_peer_http_version() {
         Headers::new(),
         headers([(b"Transfer-Encoding", b"chunked")]),
     ] {
-        let mut http10_response = Connection::new(Role::Server, Limits::default());
+        let mut http10_response = Connection::new(Role::Server);
         http10_response
             .receive_data(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
             .unwrap();
@@ -1538,7 +1662,7 @@ fn eof_preserves_complete_pipelined_messages_already_in_the_buffer() {
     // RFC 9112 Sections 9.3.2 and 9.6: closure forbids future transport data,
     // but does not erase complete pipelined requests received before EOF.
     // https://www.rfc-editor.org/rfc/rfc9112.html#section-9.3.2
-    let mut server = Connection::new(Role::Server, Limits::default());
+    let mut server = Connection::new(Role::Server);
     server
         .receive_data(b"GET /1 HTTP/1.1\r\nHost: x\r\n\r\nGET /2 HTTP/1.1\r\nHost: x\r\n\r\n")
         .unwrap();
@@ -1565,7 +1689,7 @@ fn eof_is_idempotent_but_cannot_be_followed_by_bytes() {
     // RFC 9112 Section 9.6 makes transport closure terminal. Repeating the
     // same EOF notification changes nothing; bytes after it are impossible.
     // https://www.rfc-editor.org/rfc/rfc9112.html#section-9.6
-    let mut server = Connection::new(Role::Server, Limits::default());
+    let mut server = Connection::new(Role::Server);
     server.receive_data(b"").unwrap();
     server.receive_data(b"").unwrap();
     assert!(server.receive_data(b"GET /").is_err());
@@ -1575,7 +1699,7 @@ fn eof_is_idempotent_but_cannot_be_followed_by_bytes() {
 /// Feeds `wire` in `size`-byte reads, holding each read the connection accepts
 /// in place and polling after every read, as the Python binding does.
 fn receive_holding(wire: &[u8], size: usize) -> Vec<Received> {
-    let mut server = Connection::new(Role::Server, Limits::default());
+    let mut server = Connection::new(Role::Server);
     let mut events = Vec::new();
     for part in wire.chunks(size) {
         if server.hold_body_data(part.len()) {
@@ -1601,7 +1725,7 @@ fn held_body_bytes_produce_the_same_events_as_received_bytes() {
     ];
     for wire in wires {
         for size in 1..=wire.len() {
-            let mut server = Connection::new(Role::Server, Limits::default());
+            let mut server = Connection::new(Role::Server);
             let mut expected = Vec::new();
             for part in wire.chunks(size) {
                 server.receive_data(part).unwrap();
@@ -1614,7 +1738,7 @@ fn held_body_bytes_produce_the_same_events_as_received_bytes() {
 
 #[test]
 fn bytes_are_held_only_inside_payload_with_nothing_buffered() {
-    let mut server = Connection::new(Role::Server, Limits::default());
+    let mut server = Connection::new(Role::Server);
     assert!(!server.hold_body_data(1));
     server
         .receive_data(b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n\r\nab")
@@ -1642,8 +1766,39 @@ fn bytes_are_held_only_inside_payload_with_nothing_buffered() {
 }
 
 #[test]
+fn connection_debug_shows_only_unread_input_as_a_byte_string() {
+    let mut server = Connection::new(Role::Server);
+    server
+        .receive_data(b"GET / HTTP/1.1\r\nHost: x\r\n\r\nGET /2")
+        .unwrap();
+    assert!(matches!(event(&mut server), Event::Request(_)));
+    assert!(matches!(event(&mut server), Event::EndOfMessage(_)));
+
+    let debug = format!("{server:?}");
+
+    assert!(debug.contains(r#"input: Buffer(b"GET /2")"#), "{debug}");
+}
+
+#[test]
+fn polling_before_held_bytes_are_handed_over_fails_and_keeps_the_body_order() {
+    let mut server = Connection::new(Role::Server);
+    server
+        .receive_data(b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 6\r\n\r\n")
+        .unwrap();
+    assert!(matches!(event(&mut server), Event::Request(_)));
+    assert!(server.hold_body_data(3));
+    server.receive_data(b"def").unwrap();
+
+    let polled = server.next_event().map(|_| ());
+
+    assert!(matches!(polled, Err(ProtocolError::Local(_))));
+    assert_eq!(server.next_event_in_place(3), Ok((false, false)));
+    assert_eq!(event(&mut server), Event::Data(data(b"def", false, false)));
+}
+
+#[test]
 fn held_chunk_data_carries_chunk_boundaries() {
-    let mut server = Connection::new(Role::Server, Limits::default());
+    let mut server = Connection::new(Role::Server);
     server
         .receive_data(b"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n5\r\n")
         .unwrap();
@@ -1661,7 +1816,7 @@ fn held_chunk_data_carries_chunk_boundaries() {
 
 #[test]
 fn held_bytes_are_not_accepted_after_eof_but_still_drain() {
-    let mut server = Connection::new(Role::Server, Limits::default());
+    let mut server = Connection::new(Role::Server);
     server
         .receive_data(b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 4\r\n\r\n")
         .unwrap();
@@ -1676,7 +1831,7 @@ fn held_bytes_are_not_accepted_after_eof_but_still_drain() {
 
 #[test]
 fn a_held_body_ends_the_wait_for_100_continue_when_polled() {
-    let mut server = Connection::new(Role::Server, Limits::default());
+    let mut server = Connection::new(Role::Server);
     server
         .receive_data(
             b"POST / HTTP/1.1\r\nHost: x\r\nExpect: 100-continue\r\nContent-Length: 2\r\n\r\n",
@@ -1692,7 +1847,7 @@ fn a_held_body_ends_the_wait_for_100_continue_when_polled() {
 // RFC 9112 Section 6.3 item 8: a response without framing ends at close.
 #[test]
 fn held_bytes_extend_a_close_delimited_response() {
-    let mut client = Connection::new(Role::Client, Limits::default());
+    let mut client = Connection::new(Role::Client);
     client
         .send_request(Request::new(Method::GET, b"/", headers([(b"Host", b"x")])))
         .unwrap();
@@ -1712,7 +1867,7 @@ fn held_bytes_extend_a_close_delimited_response() {
 // response is sent, so finishing its events lets the connection be reused.
 #[test]
 fn a_held_body_counts_as_received_when_the_response_is_sent() {
-    let mut server = Connection::new(Role::Server, Limits::default());
+    let mut server = Connection::new(Role::Server);
     server
         .receive_data(b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 3\r\n\r\n")
         .unwrap();
@@ -1741,7 +1896,7 @@ fn lengths_of_4_gib_and_above_frame_on_every_target() {
         (b"Content-Length: 18446744073709551615\r\n", b"ab", false),
         (b"Transfer-Encoding: chunked\r\n", b"100000000\r\nab", true),
     ] {
-        let mut server = Connection::new(Role::Server, Limits::default());
+        let mut server = Connection::new(Role::Server);
         server
             .receive_data(&[b"POST / HTTP/1.1\r\nHost: x\r\n", fields, b"\r\n", body].concat())
             .unwrap();
@@ -1751,13 +1906,13 @@ fn lengths_of_4_gib_and_above_frame_on_every_target() {
         assert_eq!(server.next_event().unwrap(), NextEvent::NeedData);
     }
 
-    let mut server = Connection::new(Role::Server, Limits::default());
+    let mut server = Connection::new(Role::Server);
     server
         .receive_data(b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 18446744073709551616\r\n\r\n")
         .unwrap();
     assert_eq!(remote_kind(&mut server), ErrorKind::Framing);
 
-    let mut client = Connection::new(Role::Client, Limits::default());
+    let mut client = Connection::new(Role::Client);
     let mut request = get(b"/");
     request.headers.push(b"Content-Length", b"4294967296");
     client.send_request(request).unwrap();
@@ -1778,7 +1933,7 @@ fn chunked_message_is_invariant_under_transport_segmentation() {
     // https://www.rfc-editor.org/rfc/rfc9112.html#section-7.1
     let wire = b"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n3;tag=yes\r\nabc\r\n0\r\nDigest: ok\r\n\r\n";
     for size in 1..=wire.len() {
-        let mut server = Connection::new(Role::Server, Limits::default());
+        let mut server = Connection::new(Role::Server);
         let mut events = Vec::new();
         for part in wire.chunks(size) {
             server.receive_data(part).unwrap();
@@ -1836,7 +1991,7 @@ fn a_server_rejecting_connect_closes_but_a_client_follows_the_response() {
         headers([(b"Content-Length", b"0")]),
     );
 
-    let mut server = Connection::new(Role::Server, Limits::default());
+    let mut server = Connection::new(Role::Server);
     server
         .receive_data(b"CONNECT example.test:443 HTTP/1.1\r\nHost: example.test:443\r\n\r\n")
         .unwrap();
@@ -1860,7 +2015,7 @@ fn a_server_rejecting_connect_closes_but_a_client_follows_the_response() {
             false,
         ),
     ] {
-        let mut client = Connection::new(Role::Client, Limits::default());
+        let mut client = Connection::new(Role::Client);
         client.send_request(request.clone()).unwrap();
         client.end_of_message(Headers::new()).unwrap();
         client.receive_data(wire).unwrap();
@@ -1883,7 +2038,7 @@ fn head_syntax_errors_win_over_limits_under_any_segmentation() {
     // limit, and are found without buffering the whole limit first.
     // https://www.rfc-editor.org/rfc/rfc9112.html#section-2.2
     fn status(wire: &[u8], limits: Limits, chunk: usize) -> (Option<u16>, usize) {
-        let mut server = Connection::new(Role::Server, limits);
+        let mut server = Connection::new(Role::Server).limits(limits);
         let mut received = 0;
         for part in wire.chunks(chunk) {
             received += part.len();
@@ -1891,13 +2046,22 @@ fn head_syntax_errors_win_over_limits_under_any_segmentation() {
             match server.next_event() {
                 Ok(NextEvent::NeedData) => {}
                 Ok(other) => panic!("unexpected result: {other:?}"),
-                Err(error) => return (error.suggested_status_code(), received),
+                Err(error) => {
+                    return (
+                        error.suggested_status_code().map(StatusCode::as_u16),
+                        received,
+                    );
+                }
             }
         }
         panic!("head outcome remained incomplete")
     }
 
-    let limits = Limits::new(512, 8).unwrap();
+    let limits = Limits::default()
+        .with_max_head_bytes(512)
+        .unwrap()
+        .with_max_header_count(8)
+        .unwrap();
     let mut invalid_early = b"GET / HTTP/1.1\r\nHost: x\r\nBad\x00Name: v\r\n".to_vec();
     invalid_early.extend(std::iter::repeat_n(b'a', 600));
     let mut invalid_late = b"GET / HTTP/1.1\r\nHost: x\r\nX: ".to_vec();
@@ -1925,7 +2089,7 @@ fn client_refuses_reuse_when_bytes_follow_the_response() {
     // RFC 9112 Section 6.3: a client must not process extra data after a
     // complete response as a separate response.
     // https://www.rfc-editor.org/rfc/rfc9112.html#section-6.3
-    let mut client = Connection::new(Role::Client, Limits::default());
+    let mut client = Connection::new(Role::Client);
     client.send_request(get(b"/a")).unwrap();
     client.end_of_message(Headers::new()).unwrap();
     client
@@ -1959,7 +2123,7 @@ fn client_refuses_reuse_when_bytes_follow_the_response() {
 
 #[test]
 fn a_request_in_flight_rejects_another_for_its_state_whatever_is_buffered() {
-    let mut client = Connection::new(Role::Client, Limits::default());
+    let mut client = Connection::new(Role::Client);
     client.send_request(get(b"/a")).unwrap();
     client.end_of_message(Headers::new()).unwrap();
     client.receive_data(b"HTTP/1.1 200 OK\r\n").unwrap();
@@ -1972,7 +2136,7 @@ fn a_request_in_flight_rejects_another_for_its_state_whatever_is_buffered() {
 #[test]
 fn a_client_cannot_send_a_request_after_a_recorded_eof() {
     // RFC 9112 Section 9.6: a server that closed answers no further request.
-    let mut client = Connection::new(Role::Client, Limits::default());
+    let mut client = Connection::new(Role::Client);
     client.receive_data(b"").unwrap();
 
     let error = client.send_request(get(b"/")).unwrap_err();
@@ -1988,7 +2152,7 @@ fn client_ends_reuse_as_soon_as_unsolicited_bytes_arrive() {
     // delimitation is lost, however the bytes were segmented and whether the
     // client's own request is still being sent.
     // https://www.rfc-editor.org/rfc/rfc9112.html#section-9.2
-    let mut reused = Connection::new(Role::Client, Limits::default());
+    let mut reused = Connection::new(Role::Client);
     reused.send_request(get(b"/")).unwrap();
     reused.end_of_message(Headers::new()).unwrap();
     reused
@@ -2003,7 +2167,7 @@ fn client_ends_reuse_as_soon_as_unsolicited_bytes_arrive() {
     assert!(!reused.keep_alive());
     assert_eq!(remote_kind(&mut reused), ErrorKind::Unexpected);
 
-    let mut sending = Connection::new(Role::Client, Limits::default());
+    let mut sending = Connection::new(Role::Client);
     let mut request = get(b"/");
     request.headers.push(b"Content-Length", b"1");
     sending.send_request(request).unwrap();
@@ -2024,7 +2188,7 @@ fn informational_responses_are_never_sent_to_http10_clients() {
     // HTTP/1.0 client.
     // https://www.rfc-editor.org/rfc/rfc9110.html#section-15.2
     for status in [100, 103] {
-        let mut server = Connection::new(Role::Server, Limits::default());
+        let mut server = Connection::new(Role::Server);
         server
             .receive_data(b"POST / HTTP/1.0\r\nContent-Length: 1\r\nExpect: 100-continue\r\n\r\n")
             .unwrap();
@@ -2043,7 +2207,7 @@ fn http10_upgrade_proposals_are_ignored() {
     // RFC 9110 Section 7.8: a server must ignore Upgrade received in an
     // HTTP/1.0 request.
     // https://www.rfc-editor.org/rfc/rfc9110.html#section-7.8
-    let mut server = Connection::new(Role::Server, Limits::default());
+    let mut server = Connection::new(Role::Server);
     server
         .receive_data(b"GET / HTTP/1.0\r\nConnection: upgrade\r\nUpgrade: websocket\r\n\r\n")
         .unwrap();
@@ -2062,7 +2226,11 @@ fn chunk_extension_bytes_are_bounded_per_message() {
     // RFC 9112 Section 7.1.1: a server ought to limit the total length of
     // chunk extensions received in a request.
     // https://www.rfc-editor.org/rfc/rfc9112.html#section-7.1.1
-    let limits = Limits::new(64, 8).unwrap();
+    let limits = Limits::default()
+        .with_max_head_bytes(64)
+        .unwrap()
+        .with_max_header_count(8)
+        .unwrap();
     let message = |chunks: usize| {
         let mut wire = b"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
         for _ in 0..chunks {
@@ -2072,7 +2240,7 @@ fn chunk_extension_bytes_are_bounded_per_message() {
         wire
     };
 
-    let mut server = Connection::new(Role::Server, limits);
+    let mut server = Connection::new(Role::Server).limits(limits);
     for _ in 0..2 {
         server.receive_data(&message(7)).unwrap();
         loop {
@@ -2087,7 +2255,7 @@ fn chunk_extension_bytes_are_bounded_per_message() {
         assert!(idle(&server));
     }
 
-    let mut server = Connection::new(Role::Server, limits);
+    let mut server = Connection::new(Role::Server).limits(limits);
     server.receive_data(&message(8)).unwrap();
     let error = loop {
         match server.next_event() {
@@ -2097,7 +2265,10 @@ fn chunk_extension_bytes_are_bounded_per_message() {
         }
     };
     assert_eq!(
-        (error.kind(), error.suggested_status_code()),
+        (
+            error.kind(),
+            error.suggested_status_code().map(StatusCode::as_u16)
+        ),
         (Some(ErrorKind::TooLarge), Some(400))
     );
 }
@@ -2131,7 +2302,7 @@ fn request_target_form_depends_on_the_method() {
             target.to_vec(),
             headers([(b"Host", b"example.test")]),
         );
-        let mut client = Connection::new(Role::Client, Limits::default());
+        let mut client = Connection::new(Role::Client);
         assert_eq!(
             client.send_request(request).is_ok(),
             valid,
@@ -2142,13 +2313,16 @@ fn request_target_form_depends_on_the_method() {
         wire.push(b' ');
         wire.extend_from_slice(target);
         wire.extend_from_slice(b" HTTP/1.1\r\nHost: example.test\r\n\r\n");
-        let mut server = Connection::new(Role::Server, Limits::default());
+        let mut server = Connection::new(Role::Server);
         server.receive_data(&wire).unwrap();
         match server.next_event() {
             Ok(NextEvent::Event(Event::Request(_))) => assert!(valid, "receive {target:?}"),
             Err(error) => {
                 assert!(!valid, "receive {target:?}");
-                assert_eq!(error.suggested_status_code(), Some(400));
+                assert_eq!(
+                    error.suggested_status_code().map(StatusCode::as_u16),
+                    Some(400)
+                );
             }
             Ok(other) => panic!("unexpected result: {other:?}"),
         }
@@ -2161,7 +2335,7 @@ fn final_response_before_the_request_body_ends_leaves_reuse_to_the_caller() {
     // entire request content says whether it will close or read on; RFC 9112
     // Section 9.3 lets it read the rest and reuse the connection.
     // https://www.rfc-editor.org/rfc/rfc9110.html#section-10.1.1
-    let mut server = Connection::new(Role::Server, Limits::default());
+    let mut server = Connection::new(Role::Server);
     server
         .receive_data(b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 10\r\n\r\nabc")
         .unwrap();
@@ -2185,7 +2359,7 @@ fn final_response_before_the_request_body_ends_leaves_reuse_to_the_caller() {
 fn final_response_while_content_awaits_100_continue_announces_close() {
     // RFC 9110 Section 10.1.1: a client told no 100 Continue may never send
     // the content it held back, so the server cannot read on.
-    let mut server = Connection::new(Role::Server, Limits::default());
+    let mut server = Connection::new(Role::Server);
     server
         .receive_data(
             b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 10\r\nExpect: 100-continue\r\n\r\n",
@@ -2234,7 +2408,7 @@ fn early_response_closes_only_when_the_rest_cannot_arrive() {
         ),
     ];
     for (index, (fields, content, peer_closed, events, closes)) in cases.into_iter().enumerate() {
-        let mut server = Connection::new(Role::Server, Limits::default());
+        let mut server = Connection::new(Role::Server);
         let mut wire = b"POST / HTTP/1.1\r\nHost: x\r\n".to_vec();
         wire.extend_from_slice(fields);
         wire.extend_from_slice(b"\r\n");
@@ -2272,7 +2446,7 @@ fn a_response_after_the_peer_closed_announces_close() {
             3,
         ),
     ] {
-        let mut server = Connection::new(Role::Server, Limits::default());
+        let mut server = Connection::new(Role::Server);
         server.receive_data(wire).unwrap();
         server.receive_data(b"").unwrap();
         for _ in 0..polls {
@@ -2299,7 +2473,7 @@ fn a_response_after_the_peer_closed_announces_close() {
         b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 1\r\n\r\na\r\n",
         b"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\r\n0\r\n\r\n",
     ] {
-        let mut server = Connection::new(Role::Server, Limits::default());
+        let mut server = Connection::new(Role::Server);
         server.receive_data(wire).unwrap();
         server.receive_data(b"").unwrap();
         assert!(matches!(event(&mut server), Event::Request(_)));
@@ -2318,7 +2492,7 @@ fn a_response_after_the_peer_closed_announces_close() {
 
     // Requests buffered before the EOF are still answered on a persistent
     // connection until the last one.
-    let mut server = Connection::new(Role::Server, Limits::default());
+    let mut server = Connection::new(Role::Server);
     server
         .receive_data(b"GET /1 HTTP/1.1\r\nHost: x\r\n\r\nGET /2 HTTP/1.1\r\nHost: x\r\n\r\n")
         .unwrap();
@@ -2327,7 +2501,7 @@ fn a_response_after_the_peer_closed_announces_close() {
     event(&mut server);
     assert!(server.keep_alive());
 
-    let mut server = Connection::new(Role::Server, Limits::default());
+    let mut server = Connection::new(Role::Server);
     server
         .receive_data(
             b"POST /1 HTTP/1.1\r\nHost: x\r\nContent-Length: 1\r\n\r\naGET /2 HTTP/1.1\r\nHost: x\r\n\r\n",
@@ -2345,7 +2519,7 @@ fn a_response_after_the_peer_closed_announces_close() {
 
 #[test]
 fn content_where_none_is_allowed_names_the_reason() {
-    let mut client = Connection::new(Role::Client, Limits::default());
+    let mut client = Connection::new(Role::Client);
     client.send_request(get(b"/")).unwrap();
     assert_eq!(
         client.send_data(b"x").unwrap_err().to_string(),
@@ -2362,7 +2536,7 @@ fn content_where_none_is_allowed_names_the_reason() {
         (b"GET", 304, "a 204 or 304 response has no content"),
         (b"GET", 205, "a 205 response has no content"),
     ] {
-        let mut server = Connection::new(Role::Server, Limits::default());
+        let mut server = Connection::new(Role::Server);
         let mut wire = method.to_vec();
         wire.extend_from_slice(b" / HTTP/1.1\r\nHost: x\r\n\r\n");
         server.receive_data(&wire).unwrap();
@@ -2373,7 +2547,7 @@ fn content_where_none_is_allowed_names_the_reason() {
         assert_eq!(server.send_data(b"x").unwrap_err().to_string(), expected);
     }
 
-    let mut server = Connection::new(Role::Server, Limits::default());
+    let mut server = Connection::new(Role::Server);
     server
         .receive_data(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
         .unwrap();
@@ -2393,7 +2567,7 @@ fn keep_alive_reports_whether_the_connection_can_be_reused() {
     // either message closes them; protocol errors and switches also end HTTP.
     // https://www.rfc-editor.org/rfc/rfc9112.html#section-9.3
     let outcome = |wire: &[u8]| {
-        let mut server = Connection::new(Role::Server, Limits::default());
+        let mut server = Connection::new(Role::Server);
         server.receive_data(wire).unwrap();
         while let Ok(NextEvent::Event(_)) = server.next_event() {}
         server.keep_alive()
@@ -2405,11 +2579,11 @@ fn keep_alive_reports_whether_the_connection_can_be_reused() {
     assert!(!outcome(b"GET / HTTP/1.0\r\n\r\n"));
     assert!(!outcome(b"GET / HTTP/1.1\r\n\r\n"));
 
-    let mut closed = Connection::new(Role::Server, Limits::default());
+    let mut closed = Connection::new(Role::Server);
     closed.close().unwrap();
     assert!(!closed.keep_alive());
 
-    let mut client = Connection::new(Role::Client, Limits::default());
+    let mut client = Connection::new(Role::Client);
     client
         .send_request(Request::new(
             Method::GET,
@@ -2440,17 +2614,18 @@ fn error_response_after_a_peer_protocol_error_announces_close() {
     // After a peer protocol error the connection cannot carry another
     // request, so the error response must say that it closes.
     // https://www.rfc-editor.org/rfc/rfc9112.html#section-9.6
-    let mut server = Connection::new(Role::Server, Limits::default());
+    let mut server = Connection::new(Role::Server);
     server
         .receive_data(b"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n")
         .unwrap();
     assert!(matches!(event(&mut server), Event::Request(_)));
     let error = server.next_event().unwrap_err();
-    assert_eq!(error.suggested_status_code(), Some(400));
     assert!(!server.keep_alive());
+
+    // The suggested status is a `StatusCode`, ready to send as is.
     let bytes = server
         .send_response(Response::new(
-            StatusCode::BAD_REQUEST,
+            error.suggested_status_code().unwrap(),
             headers([(b"Content-Length", b"0")]),
         ))
         .unwrap();
@@ -2481,7 +2656,7 @@ fn a_response_after_all_request_content_arrived_keeps_the_connection() {
             1,
         ),
     ] {
-        let mut server = Connection::new(Role::Server, Limits::default());
+        let mut server = Connection::new(Role::Server);
         server.receive_data(wire).unwrap();
         for _ in 0..events {
             event(&mut server);
@@ -2503,7 +2678,7 @@ fn a_successful_connect_response_carries_no_content() {
     // RFC 9110 Section 9.3.6: a 2xx response to CONNECT switches to tunnel
     // mode after its header section and has no content.
     // https://www.rfc-editor.org/rfc/rfc9110.html#section-9.3.6
-    let mut server = Connection::new(Role::Server, Limits::default());
+    let mut server = Connection::new(Role::Server);
     server
         .receive_data(b"CONNECT example.test:443 HTTP/1.1\r\nHost: example.test:443\r\n\r\n")
         .unwrap();
@@ -2533,17 +2708,17 @@ fn connect_trace_and_reset_content_messages_carry_no_content() {
             (b"Content-Length".as_slice(), b"1".as_slice()),
             (b"Transfer-Encoding", b"chunked"),
         ] {
-            let mut client = Connection::new(Role::Client, Limits::default());
+            let mut client = Connection::new(Role::Client);
             assert!(
                 client
                     .send_request(request(method, target, Some(framing)))
                     .is_err()
             );
         }
-        let mut client = Connection::new(Role::Client, Limits::default());
+        let mut client = Connection::new(Role::Client);
         client.send_request(request(method, target, None)).unwrap();
         assert!(client.send_data(b"x").is_err());
-        Connection::new(Role::Client, Limits::default())
+        Connection::new(Role::Client)
             .send_request(request(method, target, Some((b"Content-Length", b"0"))))
             .unwrap();
     }
@@ -2565,7 +2740,7 @@ fn connect_trace_and_reset_content_messages_carry_no_content() {
             true,
         ),
     ] {
-        let mut server = Connection::new(Role::Server, Limits::default());
+        let mut server = Connection::new(Role::Server);
         server
             .receive_data(
                 &[
@@ -2579,13 +2754,15 @@ fn connect_trace_and_reset_content_messages_carry_no_content() {
             .unwrap();
         match server.next_event() {
             Ok(NextEvent::Event(Event::Request(_))) => assert!(valid),
-            Err(error) => assert!(!valid && error.suggested_status_code() == Some(400)),
+            Err(error) => assert!(
+                !valid && error.suggested_status_code().map(StatusCode::as_u16) == Some(400)
+            ),
             other => panic!("unexpected {other:?}"),
         }
     }
 
     let server = || {
-        let mut server = Connection::new(Role::Server, Limits::default());
+        let mut server = Connection::new(Role::Server);
         server
             .receive_data(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
             .unwrap();
@@ -2618,7 +2795,7 @@ fn an_http11_response_without_framing_fields_is_chunked() {
     // RFC 9112 Section 6.1: an HTTP/1.1 server can frame content of unknown
     // length with chunked transfer coding.
     // https://www.rfc-editor.org/rfc/rfc9112.html#section-6.1
-    let mut server = Connection::new(Role::Server, Limits::default());
+    let mut server = Connection::new(Role::Server);
     server
         .receive_data(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
         .unwrap();
@@ -2639,7 +2816,7 @@ fn a_response_that_ends_keep_alive_says_so_on_the_wire() {
     // SHOULD send `close`. Answering before any request ends keep-alive in
     // the state machine, and the head must announce it.
     // https://www.rfc-editor.org/rfc/rfc9110.html#section-15.5.9
-    let mut server = Connection::new(Role::Server, Limits::default());
+    let mut server = Connection::new(Role::Server);
     server
         .receive_data(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
         .unwrap();
@@ -2665,7 +2842,7 @@ fn empty_lines_before_eof_are_a_clean_close() {
     // RFC 9112 Section 2.2: a server SHOULD ignore at least one empty line
     // received before a request-line, such as a stray CRLF after a POST body.
     // https://www.rfc-editor.org/rfc/rfc9112.html#section-2.2
-    let mut server = Connection::new(Role::Server, Limits::default());
+    let mut server = Connection::new(Role::Server);
     server
         .receive_data(b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 1\r\n\r\na\r\n")
         .unwrap();
@@ -2683,7 +2860,8 @@ fn empty_lines_before_eof_are_a_clean_close() {
     // Empty lines beyond the head limit fail it whether or not they were
     // polled before EOF.
     for poll_first in [false, true] {
-        let mut server = Connection::new(Role::Server, Limits::new(4, 100).unwrap());
+        let mut server =
+            Connection::new(Role::Server).limits(Limits::default().with_max_head_bytes(4).unwrap());
         server.receive_data(b"\r\n\r\n\r\n").unwrap();
         if poll_first {
             assert_eq!(remote_kind(&mut server), ErrorKind::TooLarge);
@@ -2692,13 +2870,16 @@ fn empty_lines_before_eof_are_a_clean_close() {
         server.receive_data(b"").unwrap();
         let error = server.next_event().unwrap_err();
         assert_eq!(
-            (error.kind(), error.suggested_status_code()),
+            (
+                error.kind(),
+                error.suggested_status_code().map(StatusCode::as_u16)
+            ),
             (Some(ErrorKind::TooLarge), Some(431))
         );
     }
 
     // A lone CR is not an empty line, so it stays a truncated head.
-    let mut server = Connection::new(Role::Server, Limits::default());
+    let mut server = Connection::new(Role::Server);
     server.receive_data(b"\r\n\r").unwrap();
     server.receive_data(b"").unwrap();
     assert_eq!(remote_kind(&mut server), ErrorKind::Truncated);
@@ -2708,7 +2889,7 @@ fn empty_lines_before_eof_are_a_clean_close() {
 fn only_chunked_messages_carry_trailers() {
     // RFC 9112 Section 7.1.2: trailer fields follow chunked content.
     // https://www.rfc-editor.org/rfc/rfc9112.html#section-7.1.2
-    let mut server = Connection::new(Role::Server, Limits::default());
+    let mut server = Connection::new(Role::Server);
     server
         .receive_data(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
         .unwrap();
@@ -2733,7 +2914,7 @@ fn response_transfer_codings_without_final_chunked_end_at_close() {
         (b"gzip".as_slice(), b"coded".as_slice(), true),
         (b"gzip, chunked", b"5\r\ncoded\r\n0\r\n\r\n", false),
     ] {
-        let mut client = Connection::new(Role::Client, Limits::default());
+        let mut client = Connection::new(Role::Client);
         client.send_request(get(b"/")).unwrap();
         client.end_of_message(Headers::new()).unwrap();
         client
@@ -2769,11 +2950,15 @@ fn a_request_line_beyond_the_head_limit_is_uri_too_long() {
         (b"GET /very/long/target HTTP/1.1\r\n".as_slice(), 414),
         (b"GET / HTTP/1.1\r\nHost: example.test\r\n", 431),
     ] {
-        let mut server = Connection::new(Role::Server, Limits::new(16, 100).unwrap());
+        let mut server = Connection::new(Role::Server)
+            .limits(Limits::default().with_max_head_bytes(16).unwrap());
         server.receive_data(wire).unwrap();
         let error = server.next_event().unwrap_err();
         assert_eq!(
-            (error.kind(), error.suggested_status_code()),
+            (
+                error.kind(),
+                error.suggested_status_code().map(StatusCode::as_u16)
+            ),
             (Some(ErrorKind::TooLarge), Some(status))
         );
     }
@@ -2794,7 +2979,7 @@ fn transfer_coding_lists_split_only_outside_quoted_parameters() {
         (b"x; p=, chunked", 400),
         (b"chunked; q=1", 400),
     ] {
-        let mut server = Connection::new(Role::Server, Limits::default());
+        let mut server = Connection::new(Role::Server);
         server
             .receive_data(
                 &[
@@ -2806,7 +2991,11 @@ fn transfer_coding_lists_split_only_outside_quoted_parameters() {
             )
             .unwrap();
         assert_eq!(
-            server.next_event().unwrap_err().suggested_status_code(),
+            server
+                .next_event()
+                .unwrap_err()
+                .suggested_status_code()
+                .map(StatusCode::as_u16),
             Some(status),
             "{}",
             String::from_utf8_lossy(codings)
@@ -2838,7 +3027,7 @@ fn faulty_framing_on_a_bodyless_response_ends_the_connection() {
             b"HTTP/1.1 304 Not Modified\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n",
         ),
     ] {
-        let mut client = Connection::new(Role::Client, Limits::default());
+        let mut client = Connection::new(Role::Client);
         let mut request = get(b"/");
         request.method = Method::from_bytes(method).unwrap();
         client.send_request(request).unwrap();
@@ -2893,7 +3082,7 @@ fn lenient_clients_accept_response_heads_mainstream_clients_tolerate() {
         ),
     ] {
         let exchange = |lenient: bool| {
-            let mut client = Connection::new(Role::Client, Limits::default());
+            let mut client = Connection::new(Role::Client);
             if lenient {
                 client = client.lenient();
             }
@@ -2925,7 +3114,7 @@ fn lenient_clients_accept_response_heads_mainstream_clients_tolerate() {
         b"HTTP/1.1 200 OK\nX: a\n\t\nContent-Length: 0\n\n",
         b"HTTP/1.1 204 No Content\r\n\r\n",
     ] {
-        let mut client = Connection::new(Role::Client, Limits::default()).lenient();
+        let mut client = Connection::new(Role::Client).lenient();
         client.send_request(get(b"/")).unwrap();
         client.end_of_message(Headers::new()).unwrap();
         client.receive_data(head).unwrap();
@@ -2935,7 +3124,7 @@ fn lenient_clients_accept_response_heads_mainstream_clients_tolerate() {
     }
 
     // Requests stay strict.
-    let mut server = Connection::new(Role::Server, Limits::default()).lenient();
+    let mut server = Connection::new(Role::Server).lenient();
     server
         .receive_data(b"GET / HTTP/1.1\r\nHost: x\r\nbad/name: x\r\n\r\n")
         .unwrap();
@@ -2990,14 +3179,13 @@ fn lenient_clients_accept_whitespace_ending_a_chunk_size_line() {
         ]
         .concat();
         for size in [wire.len(), 1] {
-            let strict = Connection::new(Role::Client, Limits::default());
+            let strict = Connection::new(Role::Client);
             assert_eq!(
                 receive_response(&mut awaiting_response(strict), &wire, size),
                 Err(ErrorKind::Framing),
                 "{line:?}"
             );
-            let mut lenient =
-                awaiting_response(Connection::new(Role::Client, Limits::default()).lenient());
+            let mut lenient = awaiting_response(Connection::new(Role::Client).lenient());
             assert_eq!(
                 receive_response(&mut lenient, &wire, size),
                 Ok((None, b"hello".to_vec())),
@@ -3015,8 +3203,7 @@ fn lenient_clients_accept_whitespace_ending_a_chunk_size_line() {
             b"\r\nhello\r\n0\r\n\r\n",
         ]
         .concat();
-        let mut lenient =
-            awaiting_response(Connection::new(Role::Client, Limits::default()).lenient());
+        let mut lenient = awaiting_response(Connection::new(Role::Client).lenient());
         assert_eq!(
             receive_response(&mut lenient, &wire, wire.len()),
             Err(ErrorKind::Framing),
@@ -3026,7 +3213,7 @@ fn lenient_clients_accept_whitespace_ending_a_chunk_size_line() {
 
     // Requests stay strict: whitespace in a chunk-size line is a known
     // smuggling vector between parsers.
-    let mut server = Connection::new(Role::Server, Limits::default()).lenient();
+    let mut server = Connection::new(Role::Server).lenient();
     server
         .receive_data(b"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n5 \r\nhello\r\n0\r\n\r\n")
         .unwrap();
@@ -3043,8 +3230,7 @@ fn transfer_encoding_overrides_content_length_only_when_enabled() {
     // connection is not reused.
     let overriding = || {
         awaiting_response(
-            Connection::new(Role::Client, Limits::default())
-                .transfer_encoding_overrides_content_length(),
+            Connection::new(Role::Client).transfer_encoding_overrides_content_length(),
         )
     };
     for length in [b"3".as_slice(), b"100", b"x", b"1, 2"] {
@@ -3055,7 +3241,7 @@ fn transfer_encoding_overrides_content_length_only_when_enabled() {
         ]
         .concat();
         for size in [wire.len(), 1] {
-            let lenient = Connection::new(Role::Client, Limits::default()).lenient();
+            let lenient = Connection::new(Role::Client).lenient();
             assert_eq!(
                 receive_response(&mut awaiting_response(lenient), &wire, size),
                 Err(ErrorKind::Framing)
@@ -3092,8 +3278,7 @@ fn transfer_encoding_overrides_content_length_only_when_enabled() {
     );
 
     // Requests carrying both are always rejected.
-    let mut server = Connection::new(Role::Server, Limits::default())
-        .transfer_encoding_overrides_content_length();
+    let mut server = Connection::new(Role::Server).transfer_encoding_overrides_content_length();
     server
         .receive_data(b"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n0\r\n\r\n")
         .unwrap();
@@ -3105,13 +3290,13 @@ fn bytes_received_before_a_request_never_answer_it() {
     // RFC 9112 Section 9.2: bytes with no outstanding request are not a
     // response, however long the caller waits before polling them.
     let forged = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
-    let mut fresh = Connection::new(Role::Client, Limits::default());
+    let mut fresh = Connection::new(Role::Client);
     fresh.receive_data(forged).unwrap();
     assert!(!fresh.keep_alive());
     assert!(fresh.send_request(get(b"/")).is_err());
     assert_eq!(remote_kind(&mut fresh), ErrorKind::Unexpected);
 
-    let mut reused = Connection::new(Role::Client, Limits::default());
+    let mut reused = Connection::new(Role::Client);
     reused.send_request(get(b"/")).unwrap();
     reused.end_of_message(Headers::new()).unwrap();
     reused.receive_data(forged).unwrap();
@@ -3121,6 +3306,24 @@ fn bytes_received_before_a_request_never_answer_it() {
     reused.receive_data(forged).unwrap();
     assert!(reused.send_request(get(b"/")).is_err());
     assert_eq!(remote_kind(&mut reused), ErrorKind::Unexpected);
+}
+
+#[test]
+fn a_final_cr_at_eof_after_a_response_answers_no_request() {
+    // RFC 9112 Section 9.2: once EOF ends the input, a final CR can no longer
+    // begin an empty line, so it is data that answers no request.
+    let mut client = Connection::new(Role::Client);
+    client.send_request(get(b"/")).unwrap();
+    client.end_of_message(Headers::new()).unwrap();
+    client
+        .receive_data(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n\r\n\r")
+        .unwrap();
+    assert!(matches!(event(&mut client), Event::Response(_)));
+    assert!(matches!(event(&mut client), Event::EndOfMessage(_)));
+
+    client.receive_data(b"").unwrap();
+
+    assert_eq!(remote_kind(&mut client), ErrorKind::Unexpected);
 }
 
 #[test]
@@ -3136,7 +3339,7 @@ fn a_client_discards_empty_lines_while_no_response_is_due() {
         (b"\r\n\r\n\r", true, b"\r"),
         (b"\r\n\r\n\r", false, b"\r"),
     ] {
-        let mut after_response = Connection::new(Role::Client, Limits::default());
+        let mut after_response = Connection::new(Role::Client);
         after_response.send_request(get(b"/")).unwrap();
         after_response.end_of_message(Headers::new()).unwrap();
         after_response
@@ -3158,7 +3361,7 @@ fn a_client_discards_empty_lines_while_no_response_is_due() {
         assert_eq!(after_response.buffered_len(), kept.len());
     }
 
-    let mut idle = Connection::new(Role::Client, Limits::default());
+    let mut idle = Connection::new(Role::Client);
     idle.receive_data(b"\r\n\r\n").unwrap();
     let mut invalid = get(b"/");
     invalid.headers.push(b"Content-Length", b"x");
@@ -3185,7 +3388,7 @@ fn a_server_discards_bytes_after_a_request_that_ends_the_connection() {
     ] {
         let wire = [first, b"GET /2 HTTP/1.1\r\nHost: x\r\n\r\n"].concat();
         for size in [1, wire.len()] {
-            let mut server = Connection::new(Role::Server, Limits::default());
+            let mut server = Connection::new(Role::Server);
             let mut events = Vec::new();
             for part in wire.chunks(size) {
                 server.receive_data(part).unwrap();
@@ -3221,7 +3424,7 @@ fn a_server_discards_bytes_after_a_request_that_ends_the_connection() {
 
 #[test]
 fn a_client_does_not_reuse_a_connection_the_server_closed() {
-    let mut client = Connection::new(Role::Client, Limits::default());
+    let mut client = Connection::new(Role::Client);
     client.send_request(get(b"/")).unwrap();
     client.end_of_message(Headers::new()).unwrap();
     client
@@ -3240,7 +3443,7 @@ fn trailer_parsing_stops_at_the_end_of_the_message() {
     // completion does not depend on how the bytes were segmented.
     let wire = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n x";
     for split in [wire.len() - 2, wire.len()] {
-        let mut client = Connection::new(Role::Client, Limits::default());
+        let mut client = Connection::new(Role::Client);
         client.send_request(get(b"/")).unwrap();
         client.end_of_message(Headers::new()).unwrap();
         client.receive_data(&wire[..split]).unwrap();
@@ -3266,7 +3469,13 @@ fn assert_http_input_is_over(connection: &mut Connection) {
             panic!("expected a local error");
         };
         // A caller error names no peer failure and reads as its inner error.
-        assert_eq!((error.kind(), error.suggested_status_code()), (None, None));
+        assert_eq!(
+            (
+                error.kind(),
+                error.suggested_status_code().map(StatusCode::as_u16)
+            ),
+            (None, None)
+        );
         let ProtocolError::Local(local) = &error else {
             unreachable!()
         };
@@ -3287,7 +3496,7 @@ fn assert_http_input_is_over(connection: &mut Connection) {
 
 #[test]
 fn http_input_is_over_after_a_peer_error() {
-    let mut server = Connection::new(Role::Server, Limits::default());
+    let mut server = Connection::new(Role::Server);
     server.receive_data(b"NOT HTTP\r\n\r\n").unwrap();
     assert_eq!(remote_kind(&mut server), ErrorKind::Malformed);
     assert_eq!(server.peer_state(), State::Error);
@@ -3302,7 +3511,7 @@ fn http_input_is_over_after_a_peer_error() {
 #[test]
 fn http_input_is_over_after_connection_closed_is_delivered() {
     for role in [Role::Client, Role::Server] {
-        let mut connection = Connection::new(role, Limits::default());
+        let mut connection = Connection::new(role);
         connection.receive_data(b"").unwrap();
         // EOF alone ends nothing: the event has to be delivered first.
         connection.receive_data(b"").unwrap();
@@ -3313,7 +3522,7 @@ fn http_input_is_over_after_connection_closed_is_delivered() {
 
 #[test]
 fn http_input_is_over_after_protocol_switched_is_delivered() {
-    let mut server = Connection::new(Role::Server, Limits::default());
+    let mut server = Connection::new(Role::Server);
     server
         .receive_data(
             b"GET / HTTP/1.1\r\nHost: x\r\nConnection: upgrade\r\nUpgrade: websocket\r\n\r\nfra",
@@ -3345,7 +3554,7 @@ fn a_server_switches_only_after_the_request_content_is_read() {
     // RFC 9110 Section 7.8: a 101 sent before the request content arrived
     // switches the connection where the request ends, not where it was sent.
     // https://www.rfc-editor.org/rfc/rfc9110.html#section-7.8
-    let mut server = Connection::new(Role::Server, Limits::default());
+    let mut server = Connection::new(Role::Server);
     server
         .receive_data(
             b"POST / HTTP/1.1\r\nHost: x\r\nConnection: upgrade\r\nUpgrade: websocket\r\nContent-Length: 2\r\n\r\n",
@@ -3373,7 +3582,7 @@ fn a_server_switches_only_after_the_request_content_is_read() {
 
 #[test]
 fn a_close_delimited_response_waits_for_eof() {
-    let mut client = Connection::new(Role::Client, Limits::default());
+    let mut client = Connection::new(Role::Client);
     client.send_request(get(b"/")).unwrap();
     client.end_of_message(Headers::new()).unwrap();
     client.receive_data(b"HTTP/1.1 200 OK\r\n\r\n").unwrap();
@@ -3392,20 +3601,27 @@ fn a_close_delimited_response_waits_for_eof() {
 
 #[test]
 fn the_head_limit_bounds_trailers_and_complete_chunk_lines() {
-    let limits = Limits::new(64, 10).unwrap();
+    let limits = Limits::default()
+        .with_max_head_bytes(64)
+        .unwrap()
+        .with_max_header_count(10)
+        .unwrap();
     let head = b"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n";
     let long = [b'a'; 80];
     for body in [
         [b"0\r\nX: ".as_slice(), &long, b"\r\n\r\n"].concat(),
         [b"1;".as_slice(), &long, b"\r\nx\r\n0\r\n\r\n"].concat(),
     ] {
-        let mut server = Connection::new(Role::Server, limits);
+        let mut server = Connection::new(Role::Server).limits(limits);
         server.receive_data(head).unwrap();
         assert!(matches!(event(&mut server), Event::Request(_)));
         server.receive_data(&body).unwrap();
         let error = server.next_event().unwrap_err();
         assert_eq!(
-            (error.kind(), error.suggested_status_code()),
+            (
+                error.kind(),
+                error.suggested_status_code().map(StatusCode::as_u16)
+            ),
             (Some(ErrorKind::TooLarge), Some(400))
         );
     }
@@ -3415,11 +3631,11 @@ fn the_head_limit_bounds_trailers_and_complete_chunk_lines() {
 fn send_methods_require_the_matching_role_and_status() {
     let status = |code| StatusCode::from_u16(code).unwrap();
     let response = |code| Response::new(status(code), Headers::new());
-    let mut client = Connection::new(Role::Client, Limits::default());
+    let mut client = Connection::new(Role::Client);
     assert!(client.send_informational_response(response(100)).is_err());
     assert!(client.send_response(response(200)).is_err());
 
-    let mut server = Connection::new(Role::Server, Limits::default());
+    let mut server = Connection::new(Role::Server);
     assert!(server.send_request(get(b"/")).is_err());
     server
         .receive_data(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
@@ -3434,7 +3650,7 @@ fn send_methods_require_the_matching_role_and_status() {
 fn a_request_after_an_early_server_response_is_rejected() {
     // A server may answer before any request, for example to reject the
     // connection, but that response does not answer a later request.
-    let mut server = Connection::new(Role::Server, Limits::default());
+    let mut server = Connection::new(Role::Server);
     server
         .send_response(response(400, headers([(b"Content-Length", b"0")])))
         .unwrap();
@@ -3447,14 +3663,18 @@ fn a_request_after_an_early_server_response_is_rejected() {
 
 #[test]
 fn an_invalid_content_length_stays_invalid_whatever_follows() {
-    let mut server = Connection::new(Role::Server, Limits::default());
+    let mut server = Connection::new(Role::Server);
     server
         .receive_data(
             b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: x\r\nContent-Length: 1\r\n\r\n",
         )
         .unwrap();
     assert_eq!(
-        server.next_event().unwrap_err().suggested_status_code(),
+        server
+            .next_event()
+            .unwrap_err()
+            .suggested_status_code()
+            .map(StatusCode::as_u16),
         Some(400)
     );
 }
@@ -3480,13 +3700,18 @@ fn public_value_types_convert_display_and_close() {
             .contains("599")
     );
     assert!(
-        Limits::new(0, 1)
+        Limits::default()
+            .with_max_head_bytes(0)
             .unwrap_err()
             .to_string()
             .contains("non-zero")
     );
+    assert_eq!(
+        Limits::default().with_max_header_count(0),
+        Err(InvalidLimits)
+    );
 
-    let mut client = Connection::new(Role::Client, Limits::default());
+    let mut client = Connection::new(Role::Client);
     client
         .send_request(Request::new(
             Method::POST,
@@ -3494,12 +3719,11 @@ fn public_value_types_convert_display_and_close() {
             headers([(b"Host", b"x"), (b"Transfer-Encoding", b"chunked")]),
         ))
         .unwrap();
-    let parts = client.send_data_parts(b"hello").unwrap();
+    let framing = client.send_data_framing(b"hello".len()).unwrap();
     assert_eq!(
-        (parts.prefix.as_ref(), parts.suffix),
-        (b"5\r\n".as_slice(), b"\r\n".as_slice())
+        format!("{framing:?}"),
+        r#"DataFraming { prefix: DataPrefix(b"5\r\n"), suffix: b"\r\n" }"#
     );
-    assert_eq!(format!("{:?}", parts.prefix), r#"DataPrefix("5\\r\\n")"#);
     assert_eq!(client.peer_http_version(), None);
     client.end_of_message(Headers::new()).unwrap();
     client.close().unwrap();
@@ -3507,13 +3731,36 @@ fn public_value_types_convert_display_and_close() {
 }
 
 #[test]
+fn peer_http_version_follows_a_request_rejected_after_its_head_parsed() {
+    let mut server = Connection::new(Role::Server);
+    server
+        .receive_data(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+        .unwrap();
+    assert!(matches!(event(&mut server), Event::Request(_)));
+    assert!(matches!(event(&mut server), Event::EndOfMessage(_)));
+    server
+        .send_response(Response::new(
+            StatusCode::OK,
+            headers([(b"Content-Length", b"0")]),
+        ))
+        .unwrap();
+    server.end_of_message(Headers::new()).unwrap();
+    server
+        .receive_data(b"GET / HTTP/1.0\r\nHost: a\r\nHost: b\r\n\r\n")
+        .unwrap();
+    assert!(matches!(server.next_event(), Err(ProtocolError::Remote(_))));
+
+    assert_eq!(server.peer_http_version(), Some(Version::Http10));
+}
+
+#[test]
 fn header_count_limits_above_the_inline_slots_are_honored() {
-    let limits = Limits::new(64 * 1024, 150).unwrap();
+    let limits = Limits::default().with_max_header_count(150).unwrap();
     let fields: Vec<u8> = (0..120)
         .flat_map(|at| format!("X-{at}: v\r\n").into_bytes())
         .collect();
 
-    let mut server = Connection::new(Role::Server, limits);
+    let mut server = Connection::new(Role::Server).limits(limits);
     server
         .receive_data(
             &[
@@ -3529,7 +3776,7 @@ fn header_count_limits_above_the_inline_slots_are_honored() {
     };
     assert_eq!(request.headers.len(), 121);
 
-    let mut client = Connection::new(Role::Client, limits);
+    let mut client = Connection::new(Role::Client).limits(limits);
     client.send_request(get(b"/")).unwrap();
     client.end_of_message(Headers::new()).unwrap();
     client
@@ -3555,8 +3802,58 @@ fn header_count_limits_above_the_inline_slots_are_honored() {
 }
 
 #[test]
+fn header_count_limits_larger_than_any_section_parse_heads_and_trailers() {
+    let limits = Limits::default().with_max_header_count(usize::MAX).unwrap();
+    // "a:\n", three bytes, is the shortest field line the slot bound must allow.
+    let fields = b"a:\n".repeat(300);
+
+    let mut server = Connection::new(Role::Server).limits(limits);
+    server
+        .receive_data(
+            &[
+                b"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n".as_slice(),
+                &fields,
+                b"\r\n0\r\n",
+                &fields,
+                b"\r\n",
+            ]
+            .concat(),
+        )
+        .unwrap();
+    let Event::Request(request) = event(&mut server) else {
+        panic!("expected a request");
+    };
+    let Event::EndOfMessage(end) = event(&mut server) else {
+        panic!("expected the end of the message");
+    };
+
+    assert_eq!((request.headers.len(), end.trailers.len()), (302, 300));
+}
+
+#[test]
+fn the_header_count_limit_holds_for_the_shortest_field_lines() {
+    let limits = Limits::default().with_max_header_count(200).unwrap();
+    let head = |count: usize| {
+        [
+            b"GET / HTTP/1.1\r\nHost: x\r\n".as_slice(),
+            &b"a:\n".repeat(count),
+            b"\r\n",
+        ]
+        .concat()
+    };
+
+    let mut at_limit = Connection::new(Role::Server).limits(limits);
+    at_limit.receive_data(&head(199)).unwrap();
+    let mut over_limit = Connection::new(Role::Server).limits(limits);
+    over_limit.receive_data(&head(200)).unwrap();
+
+    assert!(matches!(event(&mut at_limit), Event::Request(_)));
+    assert_eq!(remote_kind(&mut over_limit), ErrorKind::TooLarge);
+}
+
+#[test]
 fn received_values_outside_their_grammar_are_rejected() {
-    let mut client = Connection::new(Role::Client, Limits::default());
+    let mut client = Connection::new(Role::Client);
     client.send_request(get(b"/")).unwrap();
     client.end_of_message(Headers::new()).unwrap();
     // RFC 9110 Section 15: status codes are three digits from 100.
@@ -3573,7 +3870,7 @@ fn received_values_outside_their_grammar_are_rejected() {
         // RFC 9110 Section 7.2: only ":" port may follow an IP-literal.
         (b"GET / HTTP/1.1\r\nHost: [::1]x\r\n\r\n", false),
     ] {
-        let mut server = Connection::new(Role::Server, Limits::default());
+        let mut server = Connection::new(Role::Server);
         server.receive_data(request).unwrap();
         let outcome = (0..4).try_for_each(|_| server.next_event().map(drop));
         assert_eq!(outcome.is_ok(), valid, "{}", request.escape_ascii());
@@ -3587,7 +3884,7 @@ fn a_received_status_above_599_is_a_server_error_that_cannot_be_sent() {
     // hyper, Go net/http, llhttp and nginx all accept 100 through 999.
     // https://www.rfc-editor.org/rfc/rfc9110.html#section-15
     for code in [600, 999] {
-        let mut client = Connection::new(Role::Client, Limits::default());
+        let mut client = Connection::new(Role::Client);
         client.send_request(get(b"/")).unwrap();
         client.end_of_message(Headers::new()).unwrap();
         client
@@ -3604,7 +3901,7 @@ fn a_received_status_above_599_is_a_server_error_that_cannot_be_sent() {
         assert!(client.keep_alive());
 
         // A server cannot relay it: only 100 through 599 are valid to send.
-        let mut server = Connection::new(Role::Server, Limits::default());
+        let mut server = Connection::new(Role::Server);
         server.receive_data(GET).unwrap();
         assert!(matches!(event(&mut server), Event::Request(_)));
         assert_eq!(
@@ -3617,8 +3914,8 @@ fn a_received_status_above_599_is_a_server_error_that_cannot_be_sent() {
 
 #[test]
 fn local_messages_outside_their_grammar_are_rejected() {
-    let mut client = Connection::new(Role::Client, Limits::default());
-    assert!(client.send_data_parts(b"x").is_err());
+    let mut client = Connection::new(Role::Client);
+    assert!(client.send_data_framing(1).is_err());
     let mut upgrade = get(b"/");
     upgrade.headers.push(b"Connection", b"upgrade");
     upgrade.headers.push(b"Upgrade", b"a@b");
@@ -3630,7 +3927,7 @@ fn local_messages_outside_their_grammar_are_rejected() {
         head.reason = reason.to_vec();
         head
     };
-    let mut server = Connection::new(Role::Server, Limits::default());
+    let mut server = Connection::new(Role::Server);
     server
         .receive_data(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
         .unwrap();
@@ -3658,7 +3955,7 @@ fn local_messages_outside_their_grammar_are_rejected() {
 fn local_events_outside_the_local_state_are_rejected() {
     let response = |code, headers| Response::new(StatusCode::from_u16(code).unwrap(), headers);
     let sized = || headers([(b"Content-Length", b"1")]);
-    let mut server = Connection::new(Role::Server, Limits::default());
+    let mut server = Connection::new(Role::Server);
     server
         .receive_data(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
         .unwrap();
@@ -3672,7 +3969,7 @@ fn local_events_outside_the_local_state_are_rejected() {
 
     // RFC 9110 Section 9.3.6: a 2xx answer to CONNECT ends the HTTP message
     // exchange, so the tunnel carries no body and no message end.
-    let mut tunnel = Connection::new(Role::Server, Limits::default());
+    let mut tunnel = Connection::new(Role::Server);
     tunnel
         .receive_data(b"CONNECT x:443 HTTP/1.1\r\nHost: x:443\r\n\r\n")
         .unwrap();
@@ -3729,7 +4026,7 @@ fn trace(role: Role, steps: &[Step]) -> Trace {
 }
 
 fn run_steps(role: Role, steps: &[Step], bytewise: bool) -> Trace {
-    let mut connection = Connection::new(role, Limits::default());
+    let mut connection = Connection::new(role);
     let mut seen = Vec::new();
     let mut over = false;
     for step in steps {
@@ -4297,7 +4594,7 @@ fn a_close_before_any_response_byte_is_no_response_and_a_partial_one_is_truncate
     // request with no response byte, which a client may retry; a response
     // cut short may have been acted on, so it is classified apart.
     let reused = || {
-        let mut client = Connection::new(Role::Client, Limits::default());
+        let mut client = Connection::new(Role::Client);
         client.send_request(get(b"/")).unwrap();
         client.end_of_message(Headers::new()).unwrap();
         client
@@ -4309,7 +4606,7 @@ fn a_close_before_any_response_byte_is_no_response_and_a_partial_one_is_truncate
         client
     };
     let sending = || {
-        let mut client = Connection::new(Role::Client, Limits::default());
+        let mut client = Connection::new(Role::Client);
         let mut request = get(b"/");
         request.headers.push(b"Content-Length", b"1");
         client.send_request(request).unwrap();
@@ -4341,7 +4638,10 @@ fn a_close_before_any_response_byte_is_no_response_and_a_partial_one_is_truncate
             let error = client.next_event().unwrap_err();
 
             assert_eq!(
-                (error.kind(), error.suggested_status_code()),
+                (
+                    error.kind(),
+                    error.suggested_status_code().map(StatusCode::as_u16)
+                ),
                 (Some(kind), None),
                 "{wire:?}"
             );
@@ -4355,7 +4655,7 @@ fn a_head_without_a_reason_carries_the_registered_phrase() {
     // RFC 9112 Section 4: the reason-phrase is optional, so an explicit
     // empty one is still sent as given.
     let send = |status: u16, reason: Option<&[u8]>| {
-        let mut server = Connection::new(Role::Server, Limits::default());
+        let mut server = Connection::new(Role::Server);
         server
             .receive_data(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
             .unwrap();
@@ -4402,7 +4702,7 @@ fn received_heads_report_the_body_length_known_before_the_body() {
     // for a request without framing and a response without content, and is
     // unknown for chunked and close-delimited bodies.
     let request = |fields: &[u8]| {
-        let mut server = Connection::new(Role::Server, Limits::default());
+        let mut server = Connection::new(Role::Server);
         server
             .receive_data(&[b"POST / HTTP/1.1\r\nHost: x\r\n", fields, b"\r\n"].concat())
             .unwrap();
@@ -4416,7 +4716,7 @@ fn received_heads_report_the_body_length_known_before_the_body() {
     assert_eq!(request(b"Transfer-Encoding: chunked\r\n"), None);
 
     let response = |method: Method, head: &[u8]| {
-        let mut client = Connection::new(Role::Client, Limits::default());
+        let mut client = Connection::new(Role::Client);
         client
             .send_request(Request::new(method, b"/", headers([(b"Host", b"x")])))
             .unwrap();
@@ -4453,7 +4753,7 @@ fn received_heads_report_the_body_length_known_before_the_body() {
     );
 
     // The length describes how the head was received, so equality ignores it.
-    let mut client = Connection::new(Role::Client, Limits::default());
+    let mut client = Connection::new(Role::Client);
     client
         .send_request(Request::new(Method::GET, b"/", headers([(b"Host", b"x")])))
         .unwrap();

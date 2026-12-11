@@ -4,7 +4,7 @@
 use h11r::Method;
 use h11r::{
     Connection, EndOfMessage, Event, Headers, Limits, NextEvent, ProtocolError, Request, Role,
-    State,
+    State, StatusCode,
 };
 
 pub(crate) const MAX_EVENTS: usize = 32;
@@ -31,9 +31,13 @@ pub(crate) fn connection(role: Role, control: u8) -> Connection {
     let limits = if control & 0x80 == 0 {
         Limits::default()
     } else {
-        Limits::new(512, 8).unwrap()
+        Limits::default()
+            .with_max_head_bytes(512)
+            .unwrap()
+            .with_max_header_count(8)
+            .unwrap()
     };
-    let mut connection = Connection::new(role, limits);
+    let mut connection = Connection::new(role).limits(limits);
     if control & 0x20 != 0 {
         connection = connection.lenient();
     }
@@ -85,7 +89,7 @@ pub(crate) enum Terminal {
     /// protocol, which the caller reads from then on.
     Switched(Vec<u8>),
     Error {
-        status: Option<u16>,
+        status: Option<StatusCode>,
     },
 }
 

@@ -25,6 +25,14 @@ def test_import_leaves_gil_disabled() -> None:
     assert not sys._is_gil_enabled()
 
 
+@free_threaded_only
+def test_extension_types_are_immortal_so_freeing_events_does_not_contend() -> None:
+    types = [value for value in vars(h11r._core).values() if isinstance(value, type)]
+
+    assert {cls.__name__ for cls in types} >= {"Request", "Headers", "EndOfMessage"}
+    assert [cls for cls in types if not sys._is_immortal(cls)] == []
+
+
 def test_independent_connections_do_not_share_state() -> None:
     barrier = Barrier(WORKERS)
 
