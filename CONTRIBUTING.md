@@ -151,7 +151,7 @@ mode:
 
 ```console
 uv sync --locked --group benchmark
-uv --directory crates/h11r-python run --no-sync maturin develop --release
+make develop
 uv run --no-sync python crates/h11r-python/benchmarks/compare.py --readme
 ```
 
@@ -176,6 +176,13 @@ includes:
 - an entry under `## [Unreleased]` in CHANGELOG.md (add the heading if it is
   missing) for anything a user would notice.
 
+CHANGELOG.md is written for users. An entry is a line or two: what changed
+and, for a `**Breaking:**` change, what to do instead. Prefix a change to one
+language's API with `Python:` or `Rust:`, list breaking entries first in each
+section, and leave the reasoning, comparisons and implementation details to
+the pull request. Released sections keep their facts; only their wording may
+be tidied.
+
 It is merged once CI passes and a maintainer approves it. By contributing, you
 agree that your contribution is licensed under the project's
 [MIT License ↗](https://github.com/cnzakii/h11r/blob/main/LICENSE).
@@ -189,13 +196,23 @@ published artifacts. Documentation, tests, CI and tooling changes do not by
 themselves trigger a release.
 
 The Rust crate and the Python package share the version in `Cargo.toml` under
-`[workspace.package]`. A release pull request updates it and `Cargo.lock`, and
-turns `## [Unreleased]` into a dated CHANGELOG section written for users; it
-opens the GitHub release notes, and
-`python3 .github/scripts/release_notes.py X.Y.Z` prints them as they will
-appear. Release pull requests build and test every wheel and the sdist without
-publishing. Once the required checks pass and no release-blocking issue is
-known, tag the merge commit on `main`:
+`[workspace.package]`. A release pull request does the following, then waits
+for the release workflow, which builds and tests every wheel and the sdist
+without publishing:
+
+1. Set the version, and update `Cargo.lock` and `fuzz/Cargo.lock` with
+   `cargo update -w` and `cargo update -p h11r --manifest-path fuzz/Cargo.toml`.
+2. Rename `## [Unreleased]` to `## [X.Y.Z] - YYYY-MM-DD`, dated in UTC, and
+   check that every entry is user-facing and short.
+   `python3 .github/scripts/release_notes.py X.Y.Z` prints the GitHub release
+   notes it becomes.
+3. Refresh the README benchmark as [Benchmarks](#benchmarks) describes, and
+   compare it with the previous release in the pull request.
+4. Review the translated pages that changed since the previous release
+   against English, as the translation guide asks.
+
+Once the required checks pass and no release-blocking issue is known, tag the
+merge commit on `main`:
 
 ```console
 git tag -a vX.Y.Z -m "vX.Y.Z"
