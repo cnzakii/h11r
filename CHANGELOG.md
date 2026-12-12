@@ -2,93 +2,51 @@
 
 User-visible changes to h11r are recorded here.
 
-## [Unreleased]
+## [0.6.0] - 2026-12-12
 
 ### Added
 
-- Python: `h11r.Event`, the union of the event classes, names what
-  `next_event()` returns other than a wait, for annotations such as
-  `-> h11r.Event | h11r.ReceiveStatus` and for
-  `isinstance(event, h11r.Event)`, which is false for `NEED_DATA` and
-  `NEED_RESPONSE`.
+- Python: `h11r.Event`, the union of the event classes, for annotations such
+  as `-> h11r.Event | h11r.ReceiveStatus` and for `isinstance()` checks.
 
 ### Changed
 
-- Python: the type stubs give `http_version` on `Request`,
-  `InformationalResponse` and `Response`, and `Connection.peer_http_version`,
-  as `Literal[b"1.0", b"1.1"]` instead of `bytes`, so a type checker knows a
-  `match` on both values is exhaustive.
-
-- **Breaking:** Python: `Headers.index()` and `Headers.count()` take the
-  pair positionally only, as `tuple.index()` and `tuple.count()` do and as
-  the type stub already said; the runtime had also accepted `pair=`.
-- **Breaking:** Rust: `Connection::new(role)` takes only the role and uses
-  the default limits; `.limits(limits)` sets others, chained like
-  `.lenient()`. `Limits::new(head, headers)` is replaced by named setters,
-  `Limits::default().with_max_head_bytes(n)?` and
-  `.with_max_header_count(n)?`, which change one limit and keep the other,
-  so the two can no longer be swapped. Each still rejects zero with
-  `InvalidLimits`. Python's `Connection(role, max_head_bytes=...,
-  max_header_count=...)` is unchanged.
-- **Breaking:** Rust: `Connection::send_data_framing(length)` is the one
-  zero-copy send: it records `length` body bytes as sent and returns a
-  `DataFraming` whose `prefix` and `suffix` the caller writes around them,
-  so the body may be any bytes the caller writes itself, such as a file.
-  `send_data_parts` and `DataParts`, which required the body as one
-  in-memory value and handed it back, are removed. `DataFraming` is
-  `#[must_use]`, since dropping it leaves a body recorded as sent without its
-  framing. Python's `send_data` and `send_data_parts` are unchanged.
-- **Breaking:** Rust: `suggested_status_code()` on `ProtocolError` and
-  `RemoteProtocolError` returns `Option<StatusCode>` instead of
-  `Option<u16>`, so a server passes it to `Response::new` without a
-  conversion. Python's `suggested_status_code` is still an `int` or `None`.
-- Rust: `Debug` output shows bytes as byte strings escaped once, such as
-  `Method(b"GET")`, `target: b"/items?q=1"` and
-  `[(b"Host", b"example.test")]`, instead of lists of numbers for `Method`,
-  the request target, the reason phrase, `Data`, `ProtocolSwitched` and the
-  receive buffer, and instead of escaping twice for `Headers` and
-  `DataPrefix`.
-- Rust: `Headers::get_all` takes a name of any `impl AsRef<[u8]>` type, as
-  `push` does, so `get_all("accept")` compiles, and the values it yields
-  borrow only from the headers, so a function can return a value found by
-  a temporary name.
+- **Breaking:** Python: `Headers.index()` and `Headers.count()` take the pair
+  positionally only, as `tuple` does; `pair=` raises `TypeError`.
+- **Breaking:** Rust: `Connection::new(role)` takes only the role; set limits
+  with `.limits(...)`. `Limits::new` is replaced by `with_max_head_bytes(n)`
+  and `with_max_header_count(n)`.
+- **Breaking:** Rust: `send_data_framing(length)` is the one zero-copy send and
+  returns a `#[must_use]` `DataFraming`; `send_data_parts` and `DataParts` are
+  removed.
+- **Breaking:** Rust: `suggested_status_code()` returns `Option<StatusCode>`
+  instead of `Option<u16>`.
+- Python: the type stubs give `http_version` and `peer_http_version` as
+  `Literal[b"1.0", b"1.1"]` instead of `bytes`.
+- Rust: `Debug` output shows bytes as escaped byte strings, such as
+  `Method(b"GET")`, instead of lists of numbers.
+- Rust: `Headers::get_all` takes any `impl AsRef<[u8]>` name, such as
+  `"accept"`, and its values borrow only from the headers.
 
 ### Fixed
 
-- Python: on free-threaded CPython, threads that free h11r events at the same
-  time no longer contend on the reference count of the event's type, which
-  had made a server loop slower on 8 threads than on 4. The extension's types
-  are made immortal when h11r is imported, so they are never freed.
-- A large `max_header_count` no longer makes parsing allocate a slot for
-  every allowed field: a limit such as `usize::MAX` (Python: `2**63`)
-  panicked with a capacity overflow (Python: `PanicException`), and a limit
-  in the millions allocated hundreds of megabytes per parse. Slots are now
-  sized by the section, and the limit fails at the same field count.
-- A server frames a response with `Transfer-Encoding: chunked` only when the
-  current exchange's request parsed as HTTP/1.1 (RFC 9112 Section 6.1),
-  instead of whenever an earlier request on the connection had: a response to
-  a request rejected as HTTP/1.0, to a request whose head failed to parse, or
-  sent before the next request arrived, such as a `408`, now ends by closing
-  the connection. `peer_http_version` likewise reports the version of a
-  request rejected after its head parsed.
-- A server connection treats a buffered CR after a request the same way
-  whether or not the LF that ends the empty line has arrived, so polling
-  reports `NEED_DATA` either way. A client that reaches EOF holding a CR
-  after a complete response reports `ErrorKind.UNEXPECTED`, bytes that
-  answer no request, rather than a truncated head.
+- Python: on free-threaded CPython, threads freeing events no longer contend
+  on their type's reference count, which made 8 threads slower than 4.
+- A very large `max_header_count`, such as `2**63`, no longer panics or
+  allocates a slot for every allowed field on each parse.
+- A server uses `Transfer-Encoding: chunked` only when the current request
+  parsed as HTTP/1.1 (RFC 9112 Section 6.1). After a reused exchange, a
+  response to a rejected or unparsable request, or to none yet such as a
+  `408`, ends by closing the connection.
+- `peer_http_version` reports the version of a request rejected after its
+  head parsed.
+- A buffered CR after a request reports `NEED_DATA` whether or not its LF has
+  arrived; a client at EOF holding a CR after a response raises
+  `ErrorKind.UNEXPECTED`.
 - A client that sent `Expect: 100-continue` with `Upgrade` accepts a `101`
-  that no `100 Continue` preceded, whether or not it has started its
-  content, then sends the rest of its request before switching, and
-  `client_is_waiting_for_100_continue` turns false once the `101` arrives. RFC 9110
-  Section 7.8 obliges the server to send the `100`, but asks nothing of the
-  client, and Go and h11 accept such a `101`. A server still refuses to send
-  that `101` before a `100 Continue`, even after the content arrived, and
-  the error now says so instead of reporting an invalid `101`.
-- Sending empty body data no longer ends `client_is_waiting_for_100_continue`,
-  since it sends nothing.
-- Rust: `next_event()` while body bytes held with the hidden zero-copy API
-  are still unhanded returns `ProtocolError::Local` instead of returning
-  later bytes as the start of the body in release builds.
+  without `100 Continue` and stops waiting for it; a server must still send
+  the `100` first (RFC 9110 Section 7.8).
+- An empty `send_data()` no longer ends `client_is_waiting_for_100_continue`.
 
 ## [0.5.0] - 2026-12-02
 
@@ -142,33 +100,30 @@ transport.sendall(connection.end_of_message())
 
 ### Added
 
-- The `ProtocolSwitched` event (Rust: `Event::ProtocolSwitched`) marks the
-  point where HTTP ends and another protocol takes the connection. Its
-  `trailing_data` holds the bytes received after the HTTP boundary and `eof`
-  says whether the transport already closed. A client receives it after a
-  `101` response or a `2xx` response to CONNECT; a server on the first poll
-  after it sent one and the request is complete. No `EndOfMessage` precedes
-  it for a CONNECT `2xx` response, whose content the tunnel replaces
-  (RFC 9110 Section 9.3.6).
-- Python: `h11r.NEED_DATA` and `h11r.NEED_RESPONSE` are the members of
-  `ReceiveStatus` under their own names, so a `match` can use
-  `case h11r.NEED_DATA:`.
+- The `ProtocolSwitched` event (Rust: `Event::ProtocolSwitched`) marks where
+  HTTP ends: `trailing_data` holds the bytes received after it, and `eof`
+  says whether the transport already closed.
+- A client receives `ProtocolSwitched` after a `101` response, or after a
+  `2xx` response to CONNECT with no `EndOfMessage` first (RFC 9110 Section
+  9.3.6); a server, on its first poll after sending one once the request is
+  complete.
+- Python: `h11r.NEED_DATA` and `h11r.NEED_RESPONSE` alias the `ReceiveStatus`
+  members, so a `match` can use `case h11r.NEED_DATA:`.
 - Rust: `ProtocolError`, the error of `Connection::next_event`, holds either
   a `LocalProtocolError` or a `RemoteProtocolError`.
 - `RemoteProtocolError.kind` (Rust: `RemoteProtocolError::kind()` and
   `ProtocolError::kind()`) classifies a peer failure as an `ErrorKind`:
   `MALFORMED`, `FRAMING`, `UNSUPPORTED`, `TOO_LARGE`, `TRUNCATED`,
-  `NO_RESPONSE` or `UNEXPECTED`. `NO_RESPONSE` tells a client that the server
-  closed the connection after its request and before any byte of a response,
-  as on a stale pooled connection, apart from `TRUNCATED`, a response cut
-  short. Rust's `ErrorKind` is `#[non_exhaustive]`.
+  `NO_RESPONSE` or `UNEXPECTED`. Rust's `ErrorKind` is `#[non_exhaustive]`.
+- `NO_RESPONSE` means the server closed the connection after the client's
+  request and before any byte of a response, as on a stale pooled
+  connection; `TRUNCATED` is a response cut short.
 - `content_length` on received `Request`, `InformationalResponse` and
-  `Response` events (Rust: `content_length()`) is the length of the body that
-  follows, known before it is read: the `Content-Length`, or 0 for a message
-  without a body, such as a request without framing fields or a response to
-  HEAD. It is `None` for a chunked or close-delimited body and on a head the
-  caller builds, and equality does not compare it. A server can answer 413
-  before reading the body.
+  `Response` events (Rust: `content_length()`) is the body length known
+  before it is read: the `Content-Length`, or 0 for a message without a body
+  (a request without framing fields, a response to HEAD).
+- `content_length` is `None` for a chunked or close-delimited body and on a
+  head the caller builds, and equality does not compare it.
 - Rust: `Request::new(method, target, headers)` and
   `Response::new(status, headers)` build HTTP/1.1 heads; the head structs
   can no longer be built with struct literals.
@@ -179,100 +134,86 @@ transport.sendall(connection.end_of_message())
 - `Connection(role, transfer_encoding_overrides_content_length=True)` (Rust:
   `Connection::transfer_encoding_overrides_content_length()`) accepts a
   received response with both `Transfer-Encoding` and `Content-Length`, which
-  RFC 9112 Section 6.3 says "ought to be handled as an error" and which still
-  fails by default. `Transfer-Encoding` frames it and `Content-Length` is
-  ignored, whatever its value (Section 6.3 item 3), so `content_length` is
-  `None` for chunked content. `keep_alive` becomes false: the message may be
-  an attempt at response splitting, and closing costs only reuse. Go closes
-  the connection too; curl and hyper reuse it. The option is independent of
-  `lenient`, has no effect on a server connection, and an HTTP/1.0 response
-  with `Transfer-Encoding` still fails (Section 6.1).
+  still fails by default.
+- With that option, `Transfer-Encoding` frames the response and
+  `Content-Length` is ignored whatever its value (RFC 9112 Section 6.3), so
+  `content_length` is `None` for chunked content; `keep_alive` becomes false.
+- The option is independent of `lenient` and has no effect on a server
+  connection; an HTTP/1.0 response with `Transfer-Encoding` still fails
+  (RFC 9112 Section 6.1).
 
 ### Changed
 
 - **Breaking:** `ReceiveStatus.PAUSED` is now `ReceiveStatus.NEED_RESPONSE`
-  (Rust: `NextEvent::Paused` is now `NextEvent::NeedResponse`), and it has one
-  meaning: the request is complete and the server still owes its response,
-  because a pipelined request is already buffered or because the request
-  proposed an Upgrade or CONNECT switch. A client never receives it, and it
-  is no longer returned after a protocol switch. Empty lines after a request
-  are not a pipelined request, so a server polls `NEED_DATA` there.
-- **Breaking:** a completed exchange starts the next cycle by itself. When
-  the second of the two messages ends and `keep_alive` is true, both states
-  are `State.IDLE` again when that call returns: the `end_of_message()` that
-  ends the local message, or the `next_event()` that returns the peer's
-  `EndOfMessage`. A pipelined request is still delivered only after the
-  response before it has ended, and a response sent before the request body
-  was read still waits for that body.
+  (Rust: `NextEvent::Paused` is now `NextEvent::NeedResponse`): the request
+  is complete and the server still owes its response, because a pipelined
+  request is buffered or the request proposed an Upgrade or CONNECT switch.
+- **Breaking:** a client never receives `NEED_RESPONSE`, and it is no longer
+  returned after a protocol switch. Empty lines after a request are not a
+  pipelined request, so a server polls `NEED_DATA` there.
+- **Breaking:** a completed exchange starts the next cycle by itself: when
+  the second message ends and `keep_alive` is true, both states are
+  `State.IDLE` once that `end_of_message()` or `next_event()` call returns.
+  A pipelined request still waits for the response before it to end, and a
+  response sent before the request body was read still waits for that body.
 - **Breaking:** a client that receives bytes other than empty lines while no
   response is due, after a complete response or before any request, raises
-  `RemoteProtocolError` from `next_event()`, and `keep_alive` is false as soon
-  as the bytes are received (RFC 9112 Sections 6.3 and 9.2). Before, such
-  bytes after a response reported `PAUSED` and kept `keep_alive` true until
-  `start_next_cycle()` failed.
-- **Breaking:** HTTP input ends once `next_event()` has returned
-  `ConnectionClosed` or `ProtocolSwitched`, or raised `RemoteProtocolError`.
-  Later `next_event()` and `receive_data()` calls raise `LocalProtocolError`
-  and leave the connection unchanged. Before, `ConnectionClosed` was returned
-  again by every poll, a poll after an error raised `RemoteProtocolError`
-  again, and `receive_data()` kept buffering after a switch or an error.
+  `RemoteProtocolError` from `next_event()`, and `keep_alive` is false as
+  soon as they arrive (RFC 9112 Sections 6.3 and 9.2).
+- **Breaking:** once `next_event()` has returned `ConnectionClosed` or
+  `ProtocolSwitched`, or raised `RemoteProtocolError`, later `next_event()`
+  and `receive_data()` calls raise `LocalProtocolError` and leave the
+  connection unchanged.
 - **Breaking:** Rust: `Connection::next_event` returns
   `Result<NextEvent, ProtocolError>` instead of
   `Result<NextEvent, RemoteProtocolError>`. `ProtocolError` also offers
   `suggested_status_code()`.
 - **Breaking:** a response head without a reason of its own carries the
   phrase registered for its status, such as `HTTP/1.1 200 OK` and
-  `HTTP/1.1 100 Continue`, and an unregistered status keeps an empty reason.
-  Python's `reason=None`, the default of `send_response()`,
-  `send_informational_response()` and the `Response` and
-  `InformationalResponse` constructors, selects that phrase, and an explicit
-  `reason=b""` sends none. Rust's `Response::new` fills `reason` the same way.
-  Before, an empty reason was sent.
+  `HTTP/1.1 100 Continue`; an unregistered status keeps an empty reason.
+- **Breaking:** Python's `reason=None`, the default of `send_response()`,
+  `send_informational_response()`, `Response` and `InformationalResponse`,
+  selects that phrase, and `reason=b""` sends none. Rust's `Response::new`
+  fills `reason` the same way.
 - **Breaking:** Python: `Role`, `State`, `ReceiveStatus` and the new
-  `ErrorKind` are `enum.Enum` classes, so they can be iterated, looked up by
-  name and pickled. Members are still compared with `is`, and their `name`
-  is unchanged. `Connection()` raises `TypeError` for a `role` that is not a
-  `Role` member.
-- **Breaking:** a request or response with more fields than
-  `max_header_count` fails with the message `HTTP head exceeds
-  max_header_count` (`HTTP trailers exceed max_header_count` for trailers)
-  instead of `invalid request head: too many headers`.
+  `ErrorKind` are `enum.Enum` classes: iterable, picklable and looked up by
+  name, still compared with `is`, with unchanged `name`s. `Connection()`
+  raises `TypeError` for a `role` that is not a `Role` member.
+- **Breaking:** a head with more fields than `max_header_count` fails with
+  `HTTP head exceeds max_header_count` (for trailers, `HTTP trailers exceed
+  max_header_count`) instead of `invalid request head: too many headers`.
 - A client whose server has failed is in `State.MUST_CLOSE` whether or not it
   had a request outstanding, instead of staying in `State.IDLE`.
 - `local_state` and `peer_state` are documented as diagnostic views. Events,
   the two waits and `keep_alive` are enough to drive a connection.
-- Python: docstrings now live in the type stubs, so editors such as Pyright
-  and Pylance show them on hover and completion. `help()` on the compiled
-  classes and methods shows their signatures only.
-- A client accepts a received response status from 600 through 999 and
-  processes it as a server error (RFC 9110 Section 15), as curl, hyper, Go,
-  llhttp and nginx do, instead of raising `RemoteProtocolError`. Sending still
-  requires 100 through 599; Rust's `send_response` rejects a received status
-  above 599.
+- Python: docstrings live in the type stubs, where editors such as Pyright
+  and Pylance show them; `help()` on the compiled classes and methods shows
+  their signatures only.
+- A client accepts a received response status from 600 through 999 as a
+  server error (RFC 9110 Section 15) instead of raising `RemoteProtocolError`.
+  Sending still requires 100 through 599; Rust's `send_response` rejects a
+  received status above 599.
 - A client that receives a rejection of its CONNECT request follows that
-  response's framing and `Connection` field, and can reuse the connection.
-  RFC 9931 Section 8 requires only the server to close, so a server's
-  rejection of CONNECT still carries `Connection: close`.
+  response's framing and `Connection` field, and can reuse the connection. A
+  server's rejection still carries `Connection: close` (RFC 9931 Section 8).
 - A client discards empty lines (CRLF) received after a complete response or
   before its next request, instead of refusing to reuse the connection
   (RFC 9112 Section 9.2).
-- A lenient client also accepts spaces and tabs at the end of a chunk-size
-  line in a response, such as `5 \r\n`, as curl, hyper and Go do. RFC 9112
-  Section 7.1 allows whitespace in that line only around a chunk extension's
-  `;` and `=`, which was already accepted. Requests stay strict.
-- A server discards bytes that follow a request ending the connection, such
-  as one with `Connection: close` or an HTTP/1.0 request without keep-alive,
-  instead of reporting `PAUSED` and buffering them without limit
-  (RFC 9112 Section 9.6).
+- A lenient client also accepts spaces and tabs at the end of a response's
+  chunk-size line, such as `5 \r\n`, besides those already accepted around a
+  chunk extension's `;` and `=` (RFC 9112 Section 7.1). Requests stay strict.
+- A server discards bytes after a request that ends the connection, such as
+  `Connection: close` or HTTP/1.0 without keep-alive, instead of reporting
+  `PAUSED` and buffering them without limit (RFC 9112 Section 9.6).
 - Rust: `Content-Length` values and chunk sizes are parsed as `u64`, so 32-bit
   targets accept lengths of 4 GiB and above.
 - The receive buffer releases its memory once a read larger than 1 MiB (or
   than `max_head_bytes`, if that is larger) has been consumed, and reuses one
   allocation across smaller reads.
 - `send_request()` raises `LocalProtocolError` once EOF has been received,
-  before `next_event()` reports `ConnectionClosed`, instead of sending a
-  request no response can answer. A request sent while another is in flight
-  is refused for the connection state, whatever bytes are buffered.
+  even before `next_event()` reports `ConnectionClosed`.
+- A request sent while another is in flight is refused for the connection
+  state, whatever bytes are buffered.
 
 ### Removed
 
@@ -280,25 +221,22 @@ transport.sendall(connection.end_of_message())
   `Connection::start_next_cycle`). The connection starts the next cycle
   itself.
 - **Breaking:** the `Connection.trailing_data` property (Rust:
-  `Connection::trailing_data`). `ProtocolSwitched.trailing_data` hands over
-  the bytes of the next protocol; `buffered_nbytes` still reports how many
-  received bytes are buffered.
+  `Connection::trailing_data`). Use `ProtocolSwitched.trailing_data`;
+  `buffered_nbytes` still reports how many received bytes are buffered.
 
 ### Fixed
 
 - A server response sent after the client's EOF now carries
   `Connection: close`, and `keep_alive` is false as soon as the EOF leaves no
-  further request to read. This holds whatever the request's framing, also
-  when the response is sent before the request's `EndOfMessage` is polled.
-  Before, the response promised persistence while the connection could only
-  close.
+  further request to read, whatever the request's framing, also when the
+  response is sent before the request's `EndOfMessage` is polled.
 - A client that sent `Expect: 100-continue` with `Upgrade`, then sent its
   content without waiting, accepts a `101` response that no `100 Continue`
   preceded.
 - Python: `Headers(iterable)` no longer sizes its allocation from the
-  iterable's `__len__`. An object claiming a huge length aborted the
-  interpreter or raised `PanicException`; it now raises the usual `TypeError`
-  or `ValueError`, or builds normally.
+  iterable's `__len__`: a huge claimed length aborted the interpreter or
+  raised `PanicException`, and now raises the usual `TypeError` or
+  `ValueError`, or builds normally.
 
 ### Documentation
 
@@ -306,39 +244,39 @@ transport.sendall(connection.end_of_message())
   `receive_data()`: `bytes` stays copy-free, while a `bytearray` or
   `memoryview` from a reused buffer is copied once.
 - The first-client example reads more data on `NEED_DATA` instead of looping
-  forever on an incomplete response, and the asyncio server example rejects a
-  `content_length` above its limit before it sends `100 Continue`, so a valid
-  `Content-Length: 5, 5` no longer drops its connection.
+  forever on an incomplete response.
+- The asyncio server example rejects a `content_length` above its limit
+  before it sends `100 Continue`, so a valid `Content-Length: 5, 5` no longer
+  drops its connection.
 
 ## [0.4.0] - 2026-11-23
 
 ### Changed
 
 - A final response sent before the request content has been read no longer
-  forces `Connection: close`. The caller decides: read the rest of the content
-  and reuse the connection, as `start_next_cycle()` still requires, or send
-  `Connection: close` itself. Closure is forced only when the rest of the
-  content cannot arrive: the peer has already closed, or the client is still
-  waiting for `100 Continue` and has sent none. A 408 response always carries
-  `Connection: close` (RFC 9110 Section 15.5.9).
+  forces `Connection: close`: the caller reads the rest of the content and
+  reuses the connection, as `start_next_cycle()` still requires, or sends
+  `Connection: close` itself.
+- Closure is forced only when the rest of the content cannot arrive: the peer
+  has already closed, or the client is still waiting for `100 Continue` and
+  has sent none. A 408 response always carries `Connection: close`
+  (RFC 9110 Section 15.5.9).
 - Sending content where none is allowed names the reason instead of reporting
   `body exceeds Content-Length`: a request without `Content-Length` or
   `Transfer-Encoding`, a response to `HEAD`, or a 204, 205, or 304 response.
 - The `lenient` documentation states that it affects only client connections.
 - Python: `receive_data()` copies a `memoryview`, `bytearray`, or other
-  buffer once into a `bytes` object and treats it like received `bytes`,
-  instead of copying it into the parser and again into the `Data` event. A
+  buffer once into a `bytes` object and treats it like received `bytes`, so a
   64 KiB body read from a reused receive buffer takes about a third of the
-  time it did. As with `bytes`, consecutive such reads within a body each
-  produce their own `Data` event.
+  time. As with `bytes`, consecutive such reads within a body each produce
+  their own `Data` event.
 
 ### Removed
 
 - `send_request(body=...)` and `send_response(body=...)` (Rust:
   `send_request_with_body` and `send_response_with_body`). Send the head, then
-  `send_data()` and `end_of_message()`, with an explicit `Content-Length` where
-  wanted; this was a second way to send a body that also added
-  `Content-Length` implicitly.
+  `send_data()` and `end_of_message()`, with an explicit `Content-Length`
+  where wanted.
 
 ### Added
 
@@ -351,10 +289,10 @@ transport.sendall(connection.end_of_message())
 
 - Python: `receive_data()` keeps a `bytes` object that lies wholly within a
   message body instead of copying it, and the next `Data` event's `data` is
-  that same object. Consecutive such reads each produce their own `Data`
-  event rather than one combined event. A large body received in `bytes`
-  reads takes about half the CPU time it did; `bytearray` and `memoryview`
-  input is copied as before.
+  that same object, so a large body takes about half the CPU time.
+- Python: consecutive such `bytes` reads each produce their own `Data` event
+  rather than one combined event; `bytearray` and `memoryview` input is
+  copied as before.
 - Header fields are checked once, as they are added, instead of on every
   send, so a `Headers` reused across responses is not scanned again.
 
@@ -364,28 +302,28 @@ transport.sendall(connection.end_of_message())
 
 - Lenient parsing: `Connection(role, lenient=True)` (Rust:
   `Connection::new(role, limits).lenient()`) accepts received response heads
-  that break HTTP syntax in ways mainstream clients tolerate. Invalid field
-  lines, such as a name containing `/`, are dropped; whitespace before a
-  field's colon and between status-line elements is accepted. A connection
-  that drops a field line is not reused. Requests are never parsed leniently,
-  and the default stays exactly as strict as RFC 9110 and RFC 9112.
-- `Connection.keep_alive` (Rust `Connection::keep_alive()`) reports whether
-  HTTP may continue on the connection after the current exchange, so an adapter
-  no longer reconstructs that rule from both actor states.
+  that break HTTP syntax in ways mainstream clients tolerate. Requests are
+  never parsed leniently, and the default stays exactly as strict as RFC 9110
+  and RFC 9112.
+- A lenient connection drops invalid field lines, such as a name containing
+  `/`, and is then not reused; it accepts whitespace before a field's colon
+  and between status-line elements.
+- `Connection.keep_alive` (Rust: `Connection::keep_alive()`) reports whether
+  HTTP may continue on the connection after the current exchange.
 - Python events can be constructed directly, have a readable `repr()`, and
   support positional `match` patterns such as `case h11r.Response(404)`.
-- `h11r.Headers` holds header and trailer fields. It behaves like a tuple of
-  `(name, value)` byte pairs and adds `get(name)` and `get_all(name)`, which
-  match names case-insensitively. It is a `collections.abc.Sequence` with
-  `index()` and `count()`. Received fields are converted to Python objects
-  only when read, and a `Headers` passed to a sending method is used without
-  converting its fields again.
+- `h11r.Headers` holds header and trailer fields: a
+  `collections.abc.Sequence` of `(name, value)` byte pairs that behaves like a
+  tuple, with `index()`, `count()`, and case-insensitive `get(name)` and
+  `get_all(name)`.
+- `h11r.Headers` converts received fields to Python objects only when read,
+  and a `Headers` passed to a sending method is not converted again.
 - `send_request()` and `send_response()` accept `body=` to send a complete
   message in one call (Rust: `send_request_with_body()` and
-  `send_response_with_body()`). When no framing field is present,
-  `Content-Length` is added for a body the message may carry, and a rejected
-  body leaves the connection unchanged. A successful `CONNECT` response with
-  an empty body returns only its head, since the tunnel starts there.
+  `send_response_with_body()`), adding `Content-Length` for a body the
+  message may carry when no framing field is present.
+- A rejected `body=` leaves the connection unchanged, and a successful
+  `CONNECT` response with an empty body returns only its head.
 - Rust `Method` constants for registered methods, such as `Method::GET`.
   Parsing a registered method no longer allocates.
 - The Rust crate has its own README with a tested client/server example, used
@@ -394,16 +332,18 @@ transport.sendall(connection.end_of_message())
 ### Changed
 
 - Rust: header and trailer fields use the new `Headers` type instead of
-  `Vec<(Vec<u8>, Vec<u8>)>`. All fields of a section share one buffer, so a
-  section costs two allocations regardless of its size. Build one from pairs,
-  such as `Headers::from([("Host", "example.test")])`, and pass
-  `Headers::new()` to `end_of_message()` when there are no trailers. The
-  `Header` alias for `(Vec<u8>, Vec<u8>)` is removed.
+  `Vec<(Vec<u8>, Vec<u8>)>`, and the `Header` alias for
+  `(Vec<u8>, Vec<u8>)` is removed. All fields of a section share one buffer,
+  so a section costs two allocations regardless of its size.
+- Rust: build `Headers` from pairs, such as
+  `Headers::from([("Host", "example.test")])`, and pass `Headers::new()` to
+  `end_of_message()` when there are no trailers.
 - Rust: the send methods take their message by value, as
-  `send_request(Request)`, `send_informational_response(InformationalResponse)`,
-  `send_response(Response)`, and `end_of_message(Headers)`, matching the
-  complete-message methods. Fields added to a head, such as
-  `Transfer-Encoding: chunked`, no longer copy the caller's fields.
+  `send_request(Request)`,
+  `send_informational_response(InformationalResponse)`,
+  `send_response(Response)`, and `end_of_message(Headers)`, so fields added
+  to a head, such as `Transfer-Encoding: chunked`, no longer copy the
+  caller's fields.
 - Python: event `headers` and `trailers` are `h11r.Headers` instead of tuples.
   Iteration, indexing, `len()`, and comparison with a tuple of byte pairs work
   as before; use `tuple(event.headers)` where a real tuple is required.
@@ -412,60 +352,58 @@ transport.sendall(connection.end_of_message())
   integers.
 - Python: a status code outside 100–599 raises `ValueError` however large the
   integer; very large values previously raised `OverflowError`.
-  `RemoteProtocolError.suggested_status_code` is `None` on an instance raised
-  outside the connection.
+- Python: `RemoteProtocolError.suggested_status_code` is `None` on an
+  instance raised outside the connection.
 - A client-role `start_next_cycle()` now fails, and the connection must close,
-  when peer bytes follow a complete response. RFC 9112 Section 6.3 forbids
-  processing such bytes as a separate response; previously they became the
-  response to the next request.
+  when peer bytes follow a complete response (RFC 9112 Section 6.3).
 - Request targets must use the form their method allows: authority-form with
   a port from 1 to 65535 only for `CONNECT`, `*` only for `OPTIONS`, and
-  origin-form or absolute-form otherwise, never with a fragment. Senders raise `LocalProtocolError` and
-  receivers reject the request with status 400.
+  origin-form or absolute-form otherwise, never with a fragment. Senders raise
+  `LocalProtocolError` and receivers reject the request with status 400.
 - `max_head_bytes` also bounds the total chunk-extension bytes of one message.
   Exceeding it raises `RemoteProtocolError` with status 400.
 - A final response sent while request content remains unread now carries
-  `Connection: close`, and the connection closes after the exchange. A
-  response sent once the remaining `Content-Length` content has arrived, even
-  if not yet polled, keeps the connection.
+  `Connection: close`, and the connection closes after the exchange, unless
+  the remaining `Content-Length` content has arrived, even if not yet polled.
 - HTTP/1.0 connections persist when the message carries
-  `Connection: keep-alive`, as RFC 9112 Section 9.3 allows and mainstream
-  servers do. A response to such a client gets `Connection: keep-alive` when
-  it has a known length, and `Connection: close` otherwise. A proxy, which
-  must not honor the option on requests, sends `Connection: close` itself.
+  `Connection: keep-alive` (RFC 9112 Section 9.3). A response to such a
+  client gets `Connection: keep-alive` with a known length and
+  `Connection: close` otherwise; a proxy sends `Connection: close` itself.
 - A received response whose final transfer coding is not chunked, such as
-  `Transfer-Encoding: gzip`, is read until the server closes, as RFC 9112
-  Section 6.3 requires, instead of raising `RemoteProtocolError`. Codings
-  before a final `chunked` are left in the body for the caller to decode.
-- A request whose final transfer coding is not chunked suggests status 400,
-  as RFC 9112 Section 6.3 requires, instead of 501; 501 remains for an
-  unsupported coding before a final `chunked`. A request line longer than
-  `max_head_bytes` suggests 414 instead of 431.
+  `Transfer-Encoding: gzip`, is read until the server closes instead of
+  raising `RemoteProtocolError` (RFC 9112 Section 6.3). Codings before a
+  final `chunked` are left in the body for the caller to decode.
+- A request whose final transfer coding is not chunked suggests status 400
+  instead of 501 (RFC 9112 Section 6.3); 501 remains for an unsupported
+  coding before a final `chunked`.
+- A request line longer than `max_head_bytes` suggests 414 instead of 431.
 - A response sent after a peer protocol error also carries
   `Connection: close`.
 - Rust: `DataParts.prefix` is a `DataPrefix`, which dereferences to the
   chunk-size line, and `DataParts.suffix` is `&'static [u8]`, so framing a
-  chunk no longer allocates. Python `send_data()` and `body=` sends copy the
-  body once instead of twice.
-- `Transfer-Encoding` is parsed as RFC 9110 Section 10.1.4 defines it, so a
+  chunk no longer allocates.
+- Python: `send_data()` and `body=` sends copy the body once instead of
+  twice.
+- `Transfer-Encoding` is parsed as RFC 9110 Section 10.1.4 defines it: a
   comma inside a quoted parameter no longer splits a coding, and empty list
-  elements are ignored as Section 5.6.1.2 requires. A malformed coding, or a
-  registered coding such as `chunked` or `gzip` with parameters, is rejected
-  with status 400.
-- Senders enforce the field rules of RFC 9110 and RFC 9112 for the fields
-  `h11r` interprets, raising `LocalProtocolError` for: a request without Host,
+  elements are ignored (Section 5.6.1.2).
+- A malformed transfer coding, or a registered coding such as `chunked` or
+  `gzip` with parameters, is rejected with status 400.
+- Senders raise `LocalProtocolError` under the field rules of RFC 9110 and
+  RFC 9112 for the fields `h11r` interprets: a request without Host,
   including HTTP/1.0; more than one `Content-Length` value; an empty element
   in `Connection`, `Upgrade`, `Expect`, `TE`, or `Transfer-Encoding`;
   `Upgrade` without `Connection: upgrade`; a `426` without `Upgrade`; `TE`
   naming `chunked` or without `Connection: TE`; and invalid framing fields on
-  a `HEAD` or `304` response. A request's Host field is written first.
+  a `HEAD` or `304` response.
+- A request's Host field is written first.
 - A client that receives a response with no request outstanding raises
-  `RemoteProtocolError`, as RFC 9112 Section 9.2 requires, instead of
-  accepting it. `send_request()` raises `LocalProtocolError` when peer bytes
-  arrived before it, so they can never become its response.
+  `RemoteProtocolError` instead of accepting it (RFC 9112 Section 9.2).
+- `send_request()` raises `LocalProtocolError` when peer bytes arrived before
+  it.
 - A client stops reporting `keep_alive` once it receives EOF, and
-  `start_next_cycle()` fails, since the server has closed. A server still
-  drains requests buffered before the client's EOF.
+  `start_next_cycle()` fails. A server still drains requests buffered before
+  the client's EOF.
 - A chunk extension may have whitespace after a valueless name, as the RFC
   9112 Section 7.1.1 grammar allows.
 - Faster protocol processing throughout parsing, framing, and the Python
@@ -475,32 +413,29 @@ transport.sendall(connection.end_of_message())
 ### Fixed
 
 - A head or trailer section that is invalid within `max_head_bytes` now fails
-  with the same error under every transport segmentation. Previously, a
-  segmented section could report 431 where the whole section reported 400.
-  Invalid bytes are also rejected soon after they arrive instead of after
-  `max_head_bytes` bytes have been buffered.
-- Servers no longer send `1xx` responses to HTTP/1.0 clients, as RFC 9110
-  Section 15.2 requires.
+  with the same error under every transport segmentation, where a segmented
+  section could report 431 and the whole section 400.
+- Invalid head or trailer bytes are rejected soon after they arrive instead
+  of after `max_head_bytes` bytes have been buffered.
+- Servers no longer send `1xx` responses to HTTP/1.0 clients (RFC 9110
+  Section 15.2).
 - Sending content in a `CONNECT` or `TRACE` request, or in a `205` response,
-  raises `LocalProtocolError`, as RFC 9110 Sections 9.3.6, 9.3.8, and 15.3.6
-  require. A `205` response without framing fields now carries
-  `Content-Length: 0` instead of chunked framing. A server receiving such a
-  request rejects it with status 400.
+  raises `LocalProtocolError` (RFC 9110 Sections 9.3.6, 9.3.8, and 15.3.6),
+  and a server receiving such a request rejects it with status 400.
+- A `205` response without framing fields now carries `Content-Length: 0`
+  instead of chunked framing.
 - A response that itself ends keep-alive now carries `Connection: close`:
   one sent before a request arrives, such as a `408` on an idle reused
-  connection, and one that rejects `CONNECT`. Previously the peer could not
-  tell that the connection would close.
+  connection, and one that rejects `CONNECT`.
 - A response without content, such as one to `HEAD` or a `304`, that carries
   faulty framing fields (`Transfer-Encoding` in HTTP/1.0, or with
-  `Content-Length`) now ends the connection, as RFC 9112 Sections 6.1 and 6.3
-  require. Previously an HTTP/1.0 `Connection: keep-alive` response could
-  keep it open.
+  `Content-Length`) now ends the connection, even with HTTP/1.0
+  `Connection: keep-alive` (RFC 9112 Sections 6.1 and 6.3).
 - Empty lines followed by EOF between messages, such as a stray CRLF after a
-  request body, are a clean close instead of a truncated-head error, as
-  RFC 9112 Section 2.2 allows.
+  request body, are a clean close instead of a truncated-head error
+  (RFC 9112 Section 2.2).
 - Trailer parsing stops at the end of the message, so a whitespace-led line
-  that follows it is no longer read as a folded trailer, which made the
-  result depend on transport segmentation.
+  that follows it is no longer read as a folded trailer.
 - A response to an HTTP/1.0 client that carries both `Transfer-Encoding` and
   `Content-Length` raises `LocalProtocolError`, as it does for an HTTP/1.1
   client, instead of being sent with both removed.
@@ -511,7 +446,8 @@ transport.sendall(connection.end_of_message())
 
 - Support for CPython 3.15 and free-threaded 3.15t.
 - Wheels for musl-based Linux distributions such as Alpine (`musllinux_1_2`
-  on x86_64 and aarch64), which previously built from the source distribution.
+  on x86_64 and aarch64), which previously built from the source
+  distribution.
 - `abi3t` stable-ABI wheels for CPython 3.15 and later, which install on both
   GIL-enabled and free-threaded builds without compiling from source.
 
@@ -519,10 +455,9 @@ transport.sendall(connection.end_of_message())
 
 ### Added
 
-- Python's `Connection.buffered_nbytes` reports how many received bytes are held
-  but not yet parsed. `trailing_data` already exposed those bytes, but copied
-  them on every access. Their byte length lets an adapter that pushes bytes in
-  as they arrive apply read back-pressure without materializing the backlog.
+- Python's `Connection.buffered_nbytes` reports how many received bytes are
+  held but not yet parsed, so an adapter can apply read back-pressure without
+  materializing the backlog that `trailing_data` copies on every access.
 
 ## [0.2.0] - 2026-08-02
 
@@ -532,8 +467,8 @@ transport.sendall(connection.end_of_message())
   task-oriented integration and advanced guides, generated Python API
   reference with typed stub signatures and PyO3 docstrings, and versioned
   Read the Docs deployment.
-- Allow Python transport adapters to pass byte-sized body proxies through
-  `Connection.send_data_parts(body)`. A proxy declares its exact byte length
+- Python transport adapters can pass byte-sized body proxies through
+  `Connection.send_data_parts(body)`: a proxy declares its exact byte length
   with `nbytes`, and h11r returns the identical object for the transport to
   write.
 
@@ -544,9 +479,9 @@ transport.sendall(connection.end_of_message())
 - `receive_data()` and `send_data()` read C-contiguous, unsigned-byte
   `bytearray` and `memoryview` arguments through safe per-byte buffer reads
   directly into the Rust input or output allocation, so `socket.recv_into()`
-  loops with a reused buffer avoid a `bytes` allocation per read. Other buffer
-  layouts and formats retain the previous copying behavior. Immutable `bytes`
-  are borrowed directly.
+  loops with a reused buffer avoid a `bytes` allocation per read.
+- Other buffer layouts and formats retain the previous copying behavior.
+  Immutable `bytes` are borrowed directly.
 - Back-to-back `pyperf` runs of release builds measured 3.5%–14.7% higher
   throughput than 0.1.0 across five protocol-layer workloads. These results
   exclude socket, TLS, async runtime, and application overhead.
@@ -554,7 +489,7 @@ transport.sendall(connection.end_of_message())
   owning a copy, so an event must be dropped before the connection is used
   again. The Python `Data` event still owns its `bytes`.
 
-## [0.1.1] - 2026-07-21
+## [0.1.1] - 2026-07-20
 
 ### Added
 

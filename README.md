@@ -147,18 +147,18 @@ times better h11r does, or h11 where it names h11.
 
 |  | h11r | h11 | h11r advantage |
 |---|---:|---:|---:|
-| 1 in flight | 331,534 | 23,164 | 14.3× |
-| 1 in flight, browser headers | 253,768 | 16,284 | 15.6× |
-| 16 pipelined | 1,012,693 | 52,761 | 19.2× |
-| new connection each | 281,727 | 18,277 | 15.4× |
+| 1 in flight | 315,114 | 21,396 | 14.7× |
+| 1 in flight, browser headers | 245,630 | 15,452 | 15.9× |
+| 16 pipelined | 993,672 | 50,739 | 19.6× |
+| new connection each | 277,473 | 17,836 | 15.6× |
 
 **Bulk transfer, Gbit/s** (higher is better)
 
 |  | h11r | h11 | h11r advantage |
 |---|---:|---:|---:|
-| download, 1 MiB in 64 KiB writes | 297 | 53.8 | 5.5× |
-| upload, 1 MiB in 64 KiB writes | 294 | 52.1 | 5.6× |
-| upload, chunked, 100 writes of 10 KiB | 75.8 | 16.4 | 4.6× |
+| download, 1 MiB in 64 KiB writes | 283 | 51.6 | 5.5× |
+| upload, 1 MiB in 64 KiB writes | 286 | 50.6 | 5.7× |
+| upload, chunked, 100 writes of 10 KiB | 75.1 | 16.2 | 4.6× |
 
 <details>
 <summary>Request latency and memory</summary>
@@ -167,20 +167,20 @@ times better h11r does, or h11 where it names h11.
 
 |  | h11r | h11 | h11r advantage |
 |---|---:|---:|---:|
-| P50, 1 in flight | 3.21 | 43.9 | 13.7× |
-| P99, 1 in flight | 3.38 | 46.5 | 13.8× |
-| P50, 1 in flight, browser headers | 4.04 | 61.7 | 15.3× |
-| P99, 1 in flight, browser headers | 4.21 | 65.8 | 15.6× |
+| P50, 1 in flight | 3.17 | 45.3 | 14.3× |
+| P99, 1 in flight | 4.04 | 54.4 | 13.5× |
+| P50, 1 in flight, browser headers | 4.04 | 63.0 | 15.6× |
+| P99, 1 in flight, browser headers | 5.29 | 76.5 | 14.5× |
 
 **Memory per idle connection, KiB** (lower is better)
 
 |  | h11r | h11 | h11r advantage |
 |---|---:|---:|---:|
-| HTTP/1.1 | 0.461 | 0.941 | 2.0× |
+| HTTP/1.1 | 0.458 | 0.938 | 2.0× |
 
 </details>
 
-_Environment: h11r 0.5.0 · h11 0.16.0 · CPython 3.13.12 · Apple M4 · Darwin arm64 · 2026-12-02_
+_Environment: h11r 0.6.0 · h11 0.16.0 · CPython 3.13.12 · Apple M4 · Darwin arm64 · 2026-12-12_
 
 <!-- benchmark:end -->
 
