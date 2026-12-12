@@ -16,7 +16,9 @@ import h11r
 
 
 # --8<-- [start:next_event]
-def next_event(connection: h11r.Connection, transport: socket.socket) -> object:
+def next_event(
+    connection: h11r.Connection, transport: socket.socket
+) -> h11r.Event | h11r.ReceiveStatus:
     """Return the next buffered event, reading only when h11r needs data."""
     while True:
         # Always ask h11r first. A previous socket read may have contained

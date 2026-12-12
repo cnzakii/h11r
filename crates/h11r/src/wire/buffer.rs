@@ -4,10 +4,19 @@
 /// allocation instead of allocating and freeing one each.
 const RETAINED_BYTES: usize = 1 << 20;
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub(crate) struct Buffer {
     bytes: Vec<u8>,
     start: usize,
+}
+
+/// Shows the unread bytes.
+impl std::fmt::Debug for Buffer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("Buffer")
+            .field(&crate::Escaped(self.as_slice()))
+            .finish()
+    }
 }
 
 impl Buffer {
@@ -61,6 +70,16 @@ impl Buffer {
 pub(crate) fn only_empty_lines(data: &[u8]) -> bool {
     data.split_inclusive(|byte| *byte == b'\n')
         .all(is_empty_line)
+}
+
+/// The part of `data` that must already be whole lines: before EOF, a final
+/// CR may still begin another empty line.
+pub(crate) fn lines_so_far(data: &[u8], eof: bool) -> &[u8] {
+    if eof {
+        data
+    } else {
+        data.strip_suffix(b"\r").unwrap_or(data)
+    }
 }
 
 /// Whether `line`, up to and including its LF, is empty: CRLF or bare LF.

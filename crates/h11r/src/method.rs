@@ -7,7 +7,7 @@ use std::fmt;
 /// Methods are case-sensitive and extensible. Construction accepts any
 /// non-empty token defined by HTTP semantics and preserves its original bytes.
 /// See [RFC 9110 Section 9.1](https://www.rfc-editor.org/rfc/rfc9110.html#section-9.1).
-#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct Method(Cow<'static, [u8]>);
 
 impl Method {
@@ -68,6 +68,15 @@ impl TryFrom<&[u8]> for Method {
 
     fn try_from(value: &[u8]) -> Result<Self, Self::Error> {
         Self::from_bytes(value)
+    }
+}
+
+impl fmt::Debug for Method {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_tuple("Method")
+            .field(&crate::Escaped(self.as_bytes()))
+            .finish()
     }
 }
 

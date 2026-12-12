@@ -80,17 +80,18 @@ pub(super) fn with_text_or_buffer<R>(
     }
 }
 
-/// Writes `before`, the bytes of `value`, and `after` into one new `bytes`,
-/// so the body is copied once. `framing` gets the body length.
-pub(super) fn framed<B: AsRef<[u8]>, A: AsRef<[u8]>>(
+/// Writes the framing's prefix, the bytes of `value`, and its suffix into
+/// one new `bytes`, so the body is copied once. `framing` gets the body
+/// length.
+pub(super) fn framed(
     py: Python<'_>,
     value: &Bound<'_, PyAny>,
-    framing: impl FnOnce(usize) -> Result<(B, A), core::LocalProtocolError>,
+    framing: impl FnOnce(usize) -> Result<core::DataFraming, core::LocalProtocolError>,
 ) -> PyResult<Py<PyBytes>> {
     with_buffer(value, |data| {
         let length = data.len();
-        let (before, after) = framing(length).map_err(local_error)?;
-        let (before, after) = (before.as_ref(), after.as_ref());
+        let framing = framing(length).map_err(local_error)?;
+        let (before, after) = (&*framing.prefix, framing.suffix);
         let wire = PyBytes::new_with(py, before.len() + length + after.len(), |out| {
             let (head, rest) = out.split_at_mut(before.len());
             let (body, tail) = rest.split_at_mut(length);

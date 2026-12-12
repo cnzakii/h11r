@@ -8,7 +8,7 @@ use crate::wire::{
     validate_reason, validate_trailers, write_headers,
 };
 use crate::{
-    DataParts, DataPrefix, Headers, InformationalResponse, LocalProtocolError, Request, Response,
+    DataFraming, DataPrefix, Headers, InformationalResponse, LocalProtocolError, Request, Response,
     Role, State, StatusCode, Version,
 };
 
@@ -91,7 +91,7 @@ impl Connection {
             ));
         }
         // RFC 9110 Section 15.2: HTTP/1.0 did not define any 1xx status codes.
-        if self.peer_version == Some(Version::Http10) {
+        if self.cycle.request_version == Some(Version::Http10) {
             return Err(local("a 1xx response cannot be sent to an HTTP/1.0 client"));
         }
         validate_headers(&response.headers)?;
@@ -109,6 +109,13 @@ impl Connection {
                 &response.headers,
             )
             .ok_or_else(|| local("invalid 101 Upgrade response"))?;
+        // RFC 9110 Section 7.8: a server that receives Upgrade with a
+        // 100-continue expectation MUST send 100 (Continue) before 101.
+        if response.status.as_u16() == 101 && self.cycle.expect.owes_continue() {
+            return Err(local(
+                "a request with Upgrade and Expect: 100-continue needs 100 Continue before 101",
+            ));
+        }
         self.advance_local(event)?;
         self.record_informational(response.status);
         Ok(serialize_response(
@@ -135,7 +142,8 @@ impl Connection {
             ..
         } = response;
         let fields = self.check_response(status, &reason, &headers)?;
-        let http11 = self.peer_version == Some(Version::Http11) && version == Version::Http11;
+        let http11 =
+            self.cycle.request_version == Some(Version::Http11) && version == Version::Http11;
         let framing = self.response_framing(status, version, http11, &fields, &mut headers)?;
 
         self.advance_local(self.final_response_event(status))?;
@@ -294,58 +302,66 @@ impl Connection {
             };
         framing == Framing::CloseDelimited
             || last_request
-            || (unread && self.cycle.waiting_for_continue && received == 0)
+            || (unread && self.client_is_waiting_for_100_continue() && received == 0)
             || status.as_u16() == 408
             || (self.request_is(RequestKind::Connect) && !self.opens_tunnel(status))
             || fields.close
     }
 
-    /// Serializes body bytes according to the selected message framing.
+    /// Serializes body bytes according to the selected message framing,
+    /// copying them into the returned bytes.
+    ///
+    /// [`Connection::send_data_framing`] sends the same data without the
+    /// copy.
     ///
     /// # Errors
     ///
     /// Returns [`LocalProtocolError`] if no message body is active, the current
     /// state forbids data, or the bytes exceed `Content-Length`.
     pub fn send_data(&mut self, data: &[u8]) -> Result<Vec<u8>, LocalProtocolError> {
-        let (prefix, suffix) = self.send_data_framing(data.len())?;
-        Ok([&prefix, data, suffix].concat())
+        let framing = self.send_data_framing(data.len())?;
+        Ok([&framing.prefix, data, framing.suffix].concat())
     }
 
-    /// Returns framing around the unchanged body object, avoiding a body copy.
+    /// Sends `length` body bytes that the caller writes itself, such as a
+    /// buffer it already holds or a file it hands to the transport, and
+    /// returns the framing to write around them.
     ///
-    /// Write the returned prefix, body, and suffix in order without changing
-    /// the body until all three writes complete.
+    /// The connection records the bytes as sent: write
+    /// [`DataFraming::prefix`], exactly `length` body bytes, then
+    /// [`DataFraming::suffix`], in that order and before the next send.
+    /// Otherwise it behaves as [`Connection::send_data`].
+    ///
+    /// ```
+    /// use std::io::Write;
+    /// use h11r::{Connection, Headers, Method, Request, Role};
+    ///
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let mut client = Connection::new(Role::Client);
+    /// let mut transport = client.send_request(Request::new(
+    ///     Method::POST,
+    ///     "/upload",
+    ///     Headers::from([("Host", "example.test"), ("Transfer-Encoding", "chunked")]),
+    /// ))?;
+    ///
+    /// let body = b"hello";
+    /// let framing = client.send_data_framing(body.len())?;
+    /// for part in [&framing.prefix[..], body, framing.suffix] {
+    ///     transport.write_all(part)?;
+    /// }
+    /// transport.extend(client.end_of_message(Headers::new())?);
+    ///
+    /// assert!(transport.ends_with(b"\r\n\r\n5\r\nhello\r\n0\r\n\r\n"));
+    /// # Ok(())
+    /// # }
+    /// ```
     ///
     /// # Errors
     ///
-    /// Returns [`LocalProtocolError`] under the same conditions as
-    /// [`Connection::send_data`].
-    pub fn send_data_parts<T: AsRef<[u8]>>(
-        &mut self,
-        data: T,
-    ) -> Result<DataParts<T>, LocalProtocolError> {
-        let (prefix, suffix) = self.send_data_framing(data.as_ref().len())?;
-        Ok(DataParts {
-            prefix,
-            data,
-            suffix,
-        })
-    }
-
-    #[doc(hidden)]
-    /// Returns framing bytes for a body object with `length` bytes.
-    ///
-    /// The caller must write exactly `length` body bytes between the returned
-    /// prefix and suffix.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`LocalProtocolError`] if the current message cannot accept a
-    /// body object of that length.
-    pub fn send_data_framing(
-        &mut self,
-        length: usize,
-    ) -> Result<(DataPrefix, &'static [u8]), LocalProtocolError> {
+    /// Returns [`LocalProtocolError`] if no message body is active, the current
+    /// state forbids data, or `length` exceeds the `Content-Length` left. The
+    /// connection is then unchanged.
+    pub fn send_data_framing(&mut self, length: usize) -> Result<DataFraming, LocalProtocolError> {
         let (next, prefix, suffix): (_, _, &'static [u8]) = match self
             .cycle
             .writer
@@ -369,11 +385,11 @@ impl Connection {
         };
         self.advance_local(StateEvent::Data)?;
         self.cycle.writer = Some(next);
-        self.cycle.waiting_for_continue = false;
-        // A server may omit 100 Continue once content has started to arrive,
-        // RFC 9110 Section 10.1.1, so a later 101 no longer needs one.
-        self.cycle.continue_before_upgrade = false;
-        Ok((prefix, suffix))
+        // An empty send writes nothing, so content has not started.
+        if length != 0 {
+            self.cycle.expect.proceed();
+        }
+        Ok(DataFraming { prefix, suffix })
     }
 
     /// Finishes the local message and serializes any required terminator.
@@ -413,8 +429,7 @@ impl Connection {
         };
         self.advance_local(StateEvent::EndOfMessage)?;
         self.cycle.writer = None;
-        self.cycle.waiting_for_continue = false;
-        self.cycle.continue_before_upgrade = false;
+        self.cycle.expect.proceed();
         self.finish_cycle();
         Ok(bytes)
     }

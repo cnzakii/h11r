@@ -3,6 +3,7 @@ from collections.abc import Iterable, Iterator, Sequence
 from typing import (
     ClassVar,
     Final,
+    Literal,
     Protocol,
     SupportsIndex,
     TypeAlias,
@@ -21,6 +22,7 @@ _Buffer: TypeAlias = bytes | bytearray | memoryview
 _DataT = TypeVar("_DataT", bound=_Buffer | _ByteSized)
 _HeaderInput: TypeAlias = Headers | Iterable[tuple[_Buffer | str, _Buffer | str]]
 _T = TypeVar("_T")
+_HttpVersion: TypeAlias = Literal[b"1.0", b"1.1"]
 
 class Role(enum.Enum):
     """An HTTP actor role.
@@ -204,11 +206,11 @@ class Headers(Sequence[tuple[bytes, bytes]]):
     def count(self, pair: object, /) -> int:
         """Return how many `(name, value)` pairs are equal to `pair`."""
     @overload
-    def __getitem__(self, index: SupportsIndex) -> tuple[bytes, bytes]: ...
+    def __getitem__(self, index: SupportsIndex, /) -> tuple[bytes, bytes]: ...
     @overload
-    def __getitem__(self, index: slice) -> tuple[tuple[bytes, bytes], ...]: ...
+    def __getitem__(self, index: slice, /) -> tuple[tuple[bytes, bytes], ...]: ...
     def __iter__(self) -> Iterator[tuple[bytes, bytes]]: ...
-    def __eq__(self, other: object) -> bool: ...
+    def __eq__(self, other: object, /) -> bool: ...
     def __hash__(self) -> int: ...
 
 @final
@@ -224,7 +226,7 @@ class Request:
         target (bytes): Request-target bytes from the HTTP request line. See RFC 9112
             Section 3.2.
         headers (Headers): Ordered header fields.
-        http_version (bytes): Peer HTTP version bytes.
+        http_version (bytes): The HTTP version, `b"1.1"` or `b"1.0"`.
         content_length (int | None): The length in bytes of the body that
             follows a received request, known before it is read: its
             `Content-Length`, or 0 when it has neither `Content-Length` nor
@@ -252,8 +254,8 @@ class Request:
     def headers(self) -> Headers:
         """Ordered header fields."""
     @property
-    def http_version(self) -> bytes:
-        """The peer HTTP version as bytes."""
+    def http_version(self) -> _HttpVersion:
+        """The HTTP version, `b"1.1"` or `b"1.0"`."""
     @property
     def content_length(self) -> int | None:
         """The length of the body that follows, when known before it is read."""
@@ -271,7 +273,7 @@ class InformationalResponse:
         status_code (int): Informational status code.
         reason (bytes): Reason-phrase bytes.
         headers (Headers): Ordered header fields.
-        http_version (bytes): Peer HTTP version bytes.
+        http_version (bytes): The HTTP version, `b"1.1"` or `b"1.0"`.
         content_length (int | None): 0 on a received response, which has no
             body; `None` on one constructed by the caller.
     """
@@ -295,8 +297,8 @@ class InformationalResponse:
     def headers(self) -> Headers:
         """Ordered header fields."""
     @property
-    def http_version(self) -> bytes:
-        """The peer HTTP version as bytes."""
+    def http_version(self) -> _HttpVersion:
+        """The HTTP version, `b"1.1"` or `b"1.0"`."""
     @property
     def content_length(self) -> int | None:
         """The length of the body that follows, when known before it is read."""
@@ -316,7 +318,7 @@ class Response:
             server error; a constructed or sent one is 200 through 599.
         reason (bytes): Reason-phrase bytes.
         headers (Headers): Ordered header fields.
-        http_version (bytes): Peer HTTP version bytes.
+        http_version (bytes): The HTTP version, `b"1.1"` or `b"1.0"`.
         content_length (int | None): The length in bytes of the body that
             follows a received response, known before it is read: its
             `Content-Length`, or 0 when it has no body, as for a 204 or 304
@@ -346,8 +348,8 @@ class Response:
     def headers(self) -> Headers:
         """Ordered header fields."""
     @property
-    def http_version(self) -> bytes:
-        """The peer HTTP version as bytes."""
+    def http_version(self) -> _HttpVersion:
+        """The HTTP version, `b"1.1"` or `b"1.0"`."""
     @property
     def content_length(self) -> int | None:
         """The length of the body that follows, when known before it is read."""
@@ -433,7 +435,7 @@ class ProtocolSwitched:
     def eof(self) -> bool:
         """Whether transport EOF was already received."""
 
-_Event: TypeAlias = (
+Event: TypeAlias = (
     Request
     | InformationalResponse
     | Response
@@ -442,6 +444,11 @@ _Event: TypeAlias = (
     | ConnectionClosed
     | ProtocolSwitched
 )
+"""Any event that `Connection.next_event()` returns, as opposed to a wait.
+
+A union of the event classes, usable in annotations and with `isinstance()`:
+`isinstance(event, h11r.Event)` is false for `NEED_DATA` and `NEED_RESPONSE`.
+"""
 
 @final
 class Connection:
@@ -559,7 +566,7 @@ class Connection:
                 or `ProtocolSwitched`, or raised `RemoteProtocolError`. The
                 connection is unchanged after this error.
         """
-    def next_event(self) -> _Event | ReceiveStatus:
+    def next_event(self) -> Event | ReceiveStatus:
         """Return the next peer event, or the reason there is none yet.
 
         Each event is returned once. When the event is the `EndOfMessage`
@@ -755,7 +762,7 @@ class Connection:
     def peer_state(self) -> State:
         """The peer protocol actor's lifecycle state, a diagnostic view."""
     @property
-    def peer_http_version(self) -> bytes | None:
+    def peer_http_version(self) -> _HttpVersion | None:
         """The most recently parsed peer HTTP version, if any."""
     @property
     def keep_alive(self) -> bool:
@@ -775,6 +782,7 @@ __all__ = [
     "Data",
     "EndOfMessage",
     "ErrorKind",
+    "Event",
     "Headers",
     "InformationalResponse",
     "LocalProtocolError",

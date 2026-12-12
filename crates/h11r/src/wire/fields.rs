@@ -1,7 +1,7 @@
 //! The semantics of framing and connection fields, and their validation.
 
 use super::*;
-use crate::{ErrorKind, Headers, LocalProtocolError, RemoteProtocolError, Version};
+use crate::{ErrorKind, Headers, LocalProtocolError, RemoteProtocolError, StatusCode, Version};
 
 pub(crate) fn has_field(headers: &Headers, name: &[u8]) -> bool {
     headers.get_all(name).next().is_some()
@@ -217,17 +217,17 @@ impl Fields {
             (Some(_), Some(_)) => Err(remote(
                 ErrorKind::Framing,
                 "Transfer-Encoding and Content-Length cannot be combined",
-                Some(400),
+                Some(StatusCode::BAD_REQUEST),
             )),
             (Some(_), None) if version == Version::Http10 => Err(remote(
                 ErrorKind::Framing,
                 "Transfer-Encoding is not valid HTTP/1.0 framing",
-                Some(400),
+                Some(StatusCode::BAD_REQUEST),
             )),
             (Some(codings), None) => codings.framing(response),
-            (None, Some(length)) => length
-                .map(Framing::Fixed)
-                .map_err(|message| remote(ErrorKind::Framing, message, Some(400))),
+            (None, Some(length)) => length.map(Framing::Fixed).map_err(|message| {
+                remote(ErrorKind::Framing, message, Some(StatusCode::BAD_REQUEST))
+            }),
             (None, None) if response => Ok(Framing::CloseDelimited),
             (None, None) => Ok(Framing::Fixed(0)),
         }
@@ -300,7 +300,7 @@ impl Codings {
             return Err(remote(
                 ErrorKind::Framing,
                 "invalid Transfer-Encoding field",
-                Some(400),
+                Some(StatusCode::BAD_REQUEST),
             ));
         }
         if response && !self.last_chunked {
@@ -310,14 +310,14 @@ impl Codings {
             return Err(remote(
                 ErrorKind::Framing,
                 "chunked must be the final transfer coding",
-                Some(400),
+                Some(StatusCode::BAD_REQUEST),
             ));
         }
         if self.other_before_last && !response {
             return Err(remote(
                 ErrorKind::Unsupported,
                 "only Transfer-Encoding: chunked is supported",
-                Some(501),
+                Some(StatusCode::NOT_IMPLEMENTED),
             ));
         }
         Ok(Framing::Chunked)

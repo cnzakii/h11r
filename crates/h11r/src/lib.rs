@@ -20,6 +20,16 @@ use std::{error::Error as StdError, fmt};
 const DEFAULT_MAX_HEAD_BYTES: usize = 64 * 1024;
 const DEFAULT_MAX_HEADER_COUNT: usize = 100;
 
+/// Formats bytes for `Debug` as a byte string literal, `b"..."`, escaping
+/// each byte once.
+struct Escaped<'a>(&'a [u8]);
+
+impl fmt::Debug for Escaped<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "b\"{}\"", self.0.escape_ascii())
+    }
+}
+
 /// HTTP protocol version carried by a request or response head.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Version {
@@ -43,7 +53,7 @@ impl Version {
 /// Build one with [`Request::new`]; its fields are public to read and change.
 /// Equality compares the fields, not [`Request::content_length`], which
 /// follows from them.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Request {
     /// Case-sensitive request method.
     pub method: Method,
@@ -81,6 +91,18 @@ impl Request {
     }
 }
 
+impl fmt::Debug for Request {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Request")
+            .field("method", &self.method)
+            .field("target", &Escaped(&self.target))
+            .field("headers", &self.headers)
+            .field("http_version", &self.http_version)
+            .field("content_length", &self.content_length)
+            .finish()
+    }
+}
+
 impl PartialEq for Request {
     fn eq(&self, other: &Self) -> bool {
         (&self.method, &self.target, &self.headers, self.http_version)
@@ -100,7 +122,7 @@ impl Eq for Request {}
 /// Build one with [`Response::new`]; its fields are public to read and
 /// change. Equality compares the fields, not [`Response::content_length`],
 /// which follows from them and the request.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Response {
     /// Status code, `1xx` or final.
     pub status: StatusCode,
@@ -153,6 +175,18 @@ impl Response {
     }
 }
 
+impl fmt::Debug for Response {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Response")
+            .field("status", &self.status)
+            .field("reason", &Escaped(&self.reason))
+            .field("headers", &self.headers)
+            .field("http_version", &self.http_version)
+            .field("content_length", &self.content_length)
+            .finish()
+    }
+}
+
 impl PartialEq for Response {
     fn eq(&self, other: &Self) -> bool {
         (&self.status, &self.reason, &self.headers, self.http_version)
@@ -171,7 +205,7 @@ impl Eq for Response {}
 pub type InformationalResponse = Response;
 
 /// A piece of message body.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Eq, PartialEq)]
 pub struct Data<'a> {
     /// Decoded body bytes, borrowed from the connection's input buffer.
     pub data: &'a [u8],
@@ -181,18 +215,37 @@ pub struct Data<'a> {
     pub chunk_end: bool,
 }
 
-/// Framing plus an unchanged caller-owned body object.
+impl fmt::Debug for Data<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Data")
+            .field("data", &Escaped(self.data))
+            .field("chunk_start", &self.chunk_start)
+            .field("chunk_end", &self.chunk_end)
+            .finish()
+    }
+}
+
+/// The framing around body bytes that the caller writes itself, returned by
+/// [`Connection::send_data_framing`].
 ///
-/// Write the prefix, body, and suffix in order without changing the body until
-/// all three writes complete.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct DataParts<T> {
-    /// Bytes to write before the body object.
+/// Write [`prefix`](Self::prefix), then exactly the body bytes it was asked
+/// for, then [`suffix`](Self::suffix), before the next send.
+#[derive(Clone, Copy, Eq, PartialEq)]
+#[must_use = "the body is recorded as sent; write the prefix and suffix around it"]
+pub struct DataFraming {
+    /// Bytes to write before the body: a chunk-size line, or nothing.
     pub prefix: DataPrefix,
-    /// The original body object.
-    pub data: T,
-    /// Bytes to write after the body object.
+    /// Bytes to write after the body: the CRLF that ends a chunk, or nothing.
     pub suffix: &'static [u8],
+}
+
+impl fmt::Debug for DataFraming {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DataFraming")
+            .field("prefix", &self.prefix)
+            .field("suffix", &Escaped(self.suffix))
+            .finish()
+    }
 }
 
 /// Framing written before body data: a chunk-size line, or nothing.
@@ -237,7 +290,7 @@ impl AsRef<[u8]> for DataPrefix {
 
 impl fmt::Debug for DataPrefix {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "DataPrefix({:?})", self.escape_ascii().to_string())
+        f.debug_tuple("DataPrefix").field(&Escaped(self)).finish()
     }
 }
 
@@ -258,13 +311,22 @@ pub struct EndOfMessage {
 ///
 /// The connection keeps none of these bytes and takes no more: the caller
 /// owns the transport from here.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Eq, PartialEq)]
 pub struct ProtocolSwitched<'a> {
     /// Bytes received after the HTTP boundary, which belong to the next
     /// protocol, borrowed from the connection's input buffer.
     pub trailing_data: &'a [u8],
     /// Whether transport EOF was already received.
     pub eof: bool,
+}
+
+impl fmt::Debug for ProtocolSwitched<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProtocolSwitched")
+            .field("trailing_data", &Escaped(self.trailing_data))
+            .field("eof", &self.eof)
+            .finish()
+    }
 }
 
 /// A semantic event decoded from peer bytes. Each is delivered once.
@@ -308,7 +370,20 @@ pub enum NextEvent<'a> {
     NeedResponse,
 }
 
-/// Independent resource limits applied to inbound field sections.
+/// Independent resource limits applied to inbound field sections, set on a
+/// connection with [`Connection::limits`].
+///
+/// Start from [`Limits::default`], 65,536 head bytes and 100 fields, and
+/// change either limit by name:
+///
+/// ```
+/// use h11r::{Connection, Limits, Role};
+///
+/// # fn main() -> Result<(), h11r::InvalidLimits> {
+/// let server = Connection::new(Role::Server).limits(Limits::default().with_max_header_count(50)?);
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Limits {
     /// Maximum bytes through the terminating empty line of a head or trailers.
@@ -320,24 +395,37 @@ pub struct Limits {
 }
 
 impl Limits {
-    /// Creates non-zero field-section byte and field-count limits.
+    /// Sets the maximum bytes of a head or trailer section, through its
+    /// terminating empty line. This also bounds each chunk-size line and the
+    /// total chunk-extension bytes of one message.
     ///
     /// # Errors
     ///
-    /// Returns [`InvalidLimits`] if any limit is zero.
-    pub const fn new(head: usize, headers: usize) -> Result<Self, InvalidLimits> {
-        if head == 0 || headers == 0 {
-            Err(InvalidLimits)
-        } else {
-            Ok(Self {
-                max_head_bytes: head,
-                max_header_count: headers,
-            })
+    /// Returns [`InvalidLimits`] if `bytes` is zero.
+    pub const fn with_max_head_bytes(mut self, bytes: usize) -> Result<Self, InvalidLimits> {
+        if bytes == 0 {
+            return Err(InvalidLimits);
         }
+        self.max_head_bytes = bytes;
+        Ok(self)
+    }
+
+    /// Sets the maximum number of fields in a head or trailer section.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InvalidLimits`] if `count` is zero.
+    pub const fn with_max_header_count(mut self, count: usize) -> Result<Self, InvalidLimits> {
+        if count == 0 {
+            return Err(InvalidLimits);
+        }
+        self.max_header_count = count;
+        Ok(self)
     }
 }
 
 impl Default for Limits {
+    /// 65,536 head bytes and 100 fields.
     fn default() -> Self {
         Self {
             max_head_bytes: DEFAULT_MAX_HEAD_BYTES,
@@ -384,7 +472,7 @@ impl ProtocolError {
     /// Status a server can use when rejecting the peer's input, when the
     /// peer caused the error and one is known.
     #[must_use]
-    pub const fn suggested_status_code(&self) -> Option<u16> {
+    pub const fn suggested_status_code(&self) -> Option<StatusCode> {
         match self {
             Self::Local(_) => None,
             Self::Remote(error) => error.suggested_status_code(),
@@ -429,7 +517,7 @@ impl From<RemoteProtocolError> for ProtocolError {
 pub struct RemoteProtocolError {
     pub(crate) kind: ErrorKind,
     pub(crate) message: String,
-    pub(crate) suggested_status_code: Option<u16>,
+    pub(crate) suggested_status_code: Option<StatusCode>,
 }
 
 /// The class of a [`RemoteProtocolError`], for a caller that acts on the
@@ -478,9 +566,10 @@ impl RemoteProtocolError {
         self.kind
     }
 
-    /// Status a server can use when rejecting this input.
+    /// Status a server can use when rejecting this input, ready for
+    /// [`Response::new`].
     #[must_use]
-    pub const fn suggested_status_code(&self) -> Option<u16> {
+    pub const fn suggested_status_code(&self) -> Option<StatusCode> {
         self.suggested_status_code
     }
 }
@@ -492,3 +581,55 @@ impl fmt::Display for RemoteProtocolError {
 }
 
 impl StdError for RemoteProtocolError {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn debug_shows_bytes_as_byte_strings_escaped_once() {
+        let mut request = Request::new(
+            Method::GET,
+            "/a b\"\\",
+            Headers::from([("X-Quote", "say \"hi\"\tnow")]),
+        );
+        request.method = Method::from_bytes(b"M-SEARCH").unwrap();
+        let data = Data {
+            data: b"\xff\r\n",
+            chunk_start: true,
+            chunk_end: false,
+        };
+
+        assert_eq!(
+            format!("{request:?}"),
+            r#"Request { method: Method(b"M-SEARCH"), target: b"/a b\"\\", headers: [(b"X-Quote", b"say \"hi\"\tnow")], http_version: Http11, content_length: None }"#
+        );
+        assert_eq!(
+            format!("{data:?}"),
+            r#"Data { data: b"\xff\r\n", chunk_start: true, chunk_end: false }"#
+        );
+        assert_eq!(
+            format!("{:?}", DataPrefix::chunk_size(300)),
+            r#"DataPrefix(b"12c\r\n")"#
+        );
+    }
+
+    #[test]
+    fn debug_shows_response_and_switch_bytes_as_byte_strings() {
+        let mut response = Response::new(StatusCode::OK, Headers::new());
+        response.reason = b"Fine \"\xff\"".to_vec();
+        let switched = ProtocolSwitched {
+            trailing_data: b"\x00next",
+            eof: true,
+        };
+
+        assert_eq!(
+            format!("{response:?}"),
+            r#"Response { status: StatusCode(200), reason: b"Fine \"\xff\"", headers: [], http_version: Http11, content_length: None }"#
+        );
+        assert_eq!(
+            format!("{switched:?}"),
+            r#"ProtocolSwitched { trailing_data: b"\x00next", eof: true }"#
+        );
+    }
+}

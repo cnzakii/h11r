@@ -5,8 +5,8 @@ mod send;
 
 use crate::state::{ConnectionState, StateEvent, SwitchKind, SwitchProposals};
 use crate::wire::{
-    Buffer, Fields, Framing, Reader, SectionProgress, local, only_empty_lines, protocol_matches,
-    remote, upgrade_protocols,
+    Buffer, Fields, Framing, Reader, SectionProgress, lines_so_far, local, only_empty_lines,
+    protocol_matches, remote, upgrade_protocols,
 };
 use crate::{
     ErrorKind, Event, Headers, Limits, LocalProtocolError, Method, RemoteProtocolError, Role,
@@ -81,21 +81,52 @@ struct Cycle {
     no_content: Option<&'static str>,
     chunk_extension_bytes: usize,
     request_kind: Option<RequestKind>,
+    /// The HTTP version of this cycle's request, once its head parsed.
+    request_version: Option<Version>,
     upgrade_proposals: Vec<Vec<u8>>,
     /// A `1xx` response was sent or received in this exchange.
     informational_received: bool,
-    waiting_for_continue: bool,
-    continue_before_upgrade: bool,
+    expect: Continue,
+}
+
+/// Progress of a request's `Expect: 100-continue` (RFC 9110 Section 10.1.1).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum Continue {
+    /// The request carries no 100-continue expectation.
+    #[default]
+    NotExpected,
+    /// The client expects 100 Continue and has sent no content.
+    Awaiting,
+    /// Content started, the request ended, a final status was given or the
+    /// protocol switched, without a 100 Continue.
+    Proceeding,
+    /// A 100 Continue was sent or received.
+    Continued,
+}
+
+impl Continue {
+    /// Content bytes started to flow, a message ended, a final status was
+    /// given or the protocol switched: the client is no longer waiting.
+    fn proceed(&mut self) {
+        if *self == Self::Awaiting {
+            *self = Self::Proceeding;
+        }
+    }
+
+    /// Whether the expectation still lacks its 100 Continue.
+    const fn owes_continue(self) -> bool {
+        matches!(self, Self::Awaiting | Self::Proceeding)
+    }
 }
 
 impl Connection {
-    /// Creates an idle connection with independent inbound limits.
+    /// Creates an idle connection with the default [`Limits`].
     #[must_use]
-    pub fn new(role: Role, limits: Limits) -> Self {
+    pub fn new(role: Role) -> Self {
         Self {
             role,
             state: ConnectionState::new(),
-            limits,
+            limits: Limits::default(),
             lenient: false,
             transfer_encoding_overrides_content_length: false,
             input: Buffer::default(),
@@ -105,6 +136,14 @@ impl Connection {
             peer_version: None,
             cycle: Cycle::default(),
         }
+    }
+
+    /// Bounds each inbound head or trailer section by `limits` instead of
+    /// the default [`Limits`].
+    #[must_use]
+    pub const fn limits(mut self, limits: Limits) -> Self {
+        self.limits = limits;
+        self
     }
 
     /// Accepts responses that break HTTP syntax in ways mainstream clients
@@ -205,7 +244,7 @@ impl Connection {
     /// Whether the client has sent `Expect: 100-continue` but has not begun its body.
     #[must_use]
     pub const fn client_is_waiting_for_100_continue(&self) -> bool {
-        self.cycle.waiting_for_continue
+        matches!(self.cycle.expect, Continue::Awaiting)
     }
 
     /// Number of received bytes buffered and not yet returned in events.
@@ -222,11 +261,11 @@ impl Connection {
     /// RFC 9112 Section 9.2: bytes received while a client has no response
     /// due close the connection unless they are only empty lines. Returns
     /// how many buffered bytes are such lines, or `None` if anything else is
-    /// buffered. A final CR may begin another empty line, so it stays.
+    /// buffered. Before EOF a final CR may begin another empty line, so it
+    /// stays.
     /// https://www.rfc-editor.org/rfc/rfc9112.html#section-9.2
     fn idle_empty_lines(&self) -> Option<usize> {
-        let data = self.input.as_slice();
-        let lines = data.strip_suffix(b"\r").unwrap_or(data);
+        let lines = lines_so_far(self.input.as_slice(), self.eof);
         only_empty_lines(lines).then_some(lines.len())
     }
 
@@ -281,7 +320,7 @@ impl Connection {
                 remote(
                     ErrorKind::Unexpected,
                     "event is invalid in the peer state",
-                    Some(400),
+                    Some(StatusCode::BAD_REQUEST),
                 )
             })
     }
@@ -331,9 +370,8 @@ impl Connection {
         if status.as_u16() != 101 {
             return Some(StateEvent::InformationalResponse);
         }
-        (!self.cycle.continue_before_upgrade
-            && self.valid_upgrade_response(version, fields, headers))
-        .then_some(StateEvent::ProtocolSwitch(SwitchKind::Upgrade))
+        self.valid_upgrade_response(version, fields, headers)
+            .then_some(StateEvent::ProtocolSwitch(SwitchKind::Upgrade))
     }
 
     // The `record_*` methods update the cycle after a message, sent or
@@ -351,23 +389,24 @@ impl Connection {
             self.state.disable_keep_alive();
         }
         self.cycle.request_kind = Some(RequestKind::from_method(method.as_bytes()));
-        self.cycle.waiting_for_continue = fields.expects_continue(version, framing);
-        self.cycle.continue_before_upgrade =
-            self.cycle.waiting_for_continue && !upgrades.is_empty();
+        if fields.expects_continue(version, framing) {
+            self.cycle.expect = Continue::Awaiting;
+        }
         self.cycle.upgrade_proposals = upgrades;
     }
 
     fn record_informational(&mut self, status: StatusCode) {
         self.cycle.informational_received = true;
-        if status.as_u16() == 100 {
-            self.cycle.waiting_for_continue = false;
-            self.cycle.continue_before_upgrade = false;
+        match status.as_u16() {
+            100 => self.cycle.expect = Continue::Continued,
+            // No 100 Continue follows a switch.
+            101 => self.cycle.expect.proceed(),
+            _ => {}
         }
     }
 
     fn record_response(&mut self) {
-        self.cycle.waiting_for_continue = false;
-        self.cycle.continue_before_upgrade = false;
+        self.cycle.expect.proceed();
         self.cycle.upgrade_proposals.clear();
     }
 
@@ -420,7 +459,7 @@ mod tests {
     #[test]
     fn a_drained_receive_buffer_releases_a_large_allocation() {
         let body = vec![b'a'; 1 << 20];
-        let mut server = Connection::new(Role::Server, Limits::default());
+        let mut server = Connection::new(Role::Server);
         server
             .receive_data(
                 format!(

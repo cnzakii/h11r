@@ -16,7 +16,7 @@ pub(crate) use head::*;
 pub(crate) use syntax::*;
 pub(crate) use target::*;
 
-use crate::{ErrorKind, LocalProtocolError, RemoteProtocolError};
+use crate::{ErrorKind, LocalProtocolError, RemoteProtocolError, StatusCode};
 
 pub(crate) fn local(message: impl Into<String>) -> LocalProtocolError {
     LocalProtocolError(message.into())
@@ -25,7 +25,7 @@ pub(crate) fn local(message: impl Into<String>) -> LocalProtocolError {
 pub(crate) fn remote(
     kind: ErrorKind,
     message: impl Into<String>,
-    status: Option<u16>,
+    status: Option<StatusCode>,
 ) -> RemoteProtocolError {
     RemoteProtocolError {
         kind,

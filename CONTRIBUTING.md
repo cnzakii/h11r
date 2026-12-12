@@ -49,13 +49,13 @@ runs before you push:
 
 ```console
 uv run --locked pre-commit run --all-files
-make test-rust test-python
+make test-rust test-python stubtest
 uv build --package h11r
 ```
 
-`make test-python` builds the extension in release mode with maturin first.
-`make check` runs the hooks, both test suites and the strict documentation
-build. To test free-threaded support, select the interpreter explicitly, and
+`make test-python` and `make stubtest` build the extension in release mode
+with maturin first. `make check` runs the hooks, both test suites, stubtest
+and the strict documentation build. To test free-threaded support, select the interpreter explicitly, and
 use `3.15t` the same way:
 
 ```console
@@ -96,8 +96,10 @@ point.
   framing forbids, `RemoteProtocolError` that the peer sent invalid input; the
   message names the broken rule, and a rejected call leaves the connection
   unchanged.
-- Ruff, ty, rustfmt and Clippy check the code through the pre-commit hooks.
-  Docstrings state the contract: what a method returns, raises and owns. Keep
+- Ruff, ty, rustfmt and Clippy check the code through the pre-commit hooks,
+  and mypy's stubtest (`make stubtest`) checks `_core.pyi` against the built
+  extension; ty remains the type checker, mypy is installed only for
+  stubtest. Docstrings state the contract: what a method returns, raises and owns. Keep
   public exports, type stubs, documentation and native behavior in step.
 - A test states one claim about a contract (a docstring, an RFC requirement,
   a lifecycle promise or an actionable error) and fails on a plausible wrong

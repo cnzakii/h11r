@@ -66,7 +66,7 @@ pub(crate) fn parse_request_head(
     head: &[u8],
     max_headers: usize,
 ) -> Result<Option<(usize, Request)>, RemoteProtocolError> {
-    with_slots(MaybeUninit::uninit(), max_headers, |slots| {
+    with_slots(MaybeUninit::uninit(), max_headers, head, |slots| {
         let mut parsed = httparse::Request::new(&mut []);
         let status = httparse::ParserConfig::default()
             .parse_request_with_uninit_headers(&mut parsed, head, slots)
@@ -74,7 +74,7 @@ pub(crate) fn parse_request_head(
                 parse_error(
                     error,
                     "HTTP head exceeds max_header_count",
-                    431,
+                    StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE,
                     "invalid request head",
                 )
             })?;
@@ -102,7 +102,7 @@ pub(crate) fn parse_request_head(
 fn parse_error(
     error: httparse::Error,
     too_many: &str,
-    too_many_status: u16,
+    too_many_status: StatusCode,
     invalid: &str,
 ) -> RemoteProtocolError {
     if error == httparse::Error::TooManyHeaders {
@@ -111,20 +111,28 @@ fn parse_error(
         remote(
             ErrorKind::Malformed,
             format!("{invalid}: {error}"),
-            Some(400),
+            Some(StatusCode::BAD_REQUEST),
         )
     }
 }
 
-/// Runs `parse` over `max_headers` header slots, on the stack unless the
-/// limit exceeds the default count.
-fn with_slots<T: Copy, R>(empty: T, max_headers: usize, parse: impl FnOnce(&mut [T]) -> R) -> R {
+/// Runs `parse` over enough header slots for `section` under `max_headers`,
+/// on the stack unless more than the default count are needed.
+fn with_slots<T: Copy, R>(
+    empty: T,
+    max_headers: usize,
+    section: &[u8],
+    parse: impl FnOnce(&mut [T]) -> R,
+) -> R {
+    // A field line takes at least three bytes (`a:` and a line ending), so
+    // the section holds fewer fields than this and the limit still applies.
+    let slots = max_headers.min(section.len() / 3 + 1);
     let mut inline = [empty; DEFAULT_MAX_HEADER_COUNT];
-    let mut overflow = (max_headers > inline.len()).then(|| vec![empty; max_headers]);
+    let mut overflow = (slots > inline.len()).then(|| vec![empty; slots]);
     parse(
         overflow
             .as_deref_mut()
-            .unwrap_or_else(|| &mut inline[..max_headers]),
+            .unwrap_or_else(|| &mut inline[..slots]),
     )
 }
 
@@ -169,7 +177,7 @@ pub(crate) fn parse_response_head(
     max_headers: usize,
     lenient: bool,
 ) -> Result<Option<(usize, Response, bool)>, RemoteProtocolError> {
-    with_slots(MaybeUninit::uninit(), max_headers, |slots| {
+    with_slots(MaybeUninit::uninit(), max_headers, head, |slots| {
         let mut parsed = httparse::Response::new(&mut []);
         let mut config = httparse::ParserConfig::default();
         config
@@ -183,7 +191,7 @@ pub(crate) fn parse_response_head(
                 parse_error(
                     error,
                     "HTTP head exceeds max_header_count",
-                    431,
+                    StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE,
                     "invalid response head",
                 )
             })?;
@@ -394,14 +402,12 @@ pub(crate) fn parse_trailers(
     } else {
         Cow::Borrowed(data)
     };
-    with_slots(
-        httparse::EMPTY_HEADER,
-        max_headers,
-        |slots| match httparse::parse_headers(&normalized, slots).map_err(|error| {
+    with_slots(httparse::EMPTY_HEADER, max_headers, &normalized, |slots| {
+        match httparse::parse_headers(&normalized, slots).map_err(|error| {
             parse_error(
                 error,
                 "HTTP trailers exceed max_header_count",
-                400,
+                StatusCode::BAD_REQUEST,
                 "invalid trailer field",
             )
         })? {
@@ -410,6 +416,6 @@ pub(crate) fn parse_trailers(
                 copy_headers(&normalized, headers, false),
             ))),
             httparse::Status::Partial => Ok(None),
-        },
-    )
+        }
+    })
 }

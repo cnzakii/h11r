@@ -3,6 +3,7 @@ from __future__ import annotations
 import copy
 import enum
 import pickle
+import typing
 from collections.abc import Sequence
 
 import h11r
@@ -436,6 +437,29 @@ def test_a_pipelined_request_waits_for_the_response_to_end() -> None:
     second = server.next_event()
     assert isinstance(second, h11r.Request)
     assert second.target == b"/2"
+
+
+def test_event_tells_every_event_from_a_wait() -> None:
+    server = h11r.Connection(h11r.Role.SERVER)
+    server.receive_data(b"GET / HTTP/1.1\r\nHost: example.test\r\n\r\n")
+    received = [server.next_event(), server.next_event()]
+    server.send_response(200, [("Content-Length", "0")])
+    server.end_of_message()
+    server.receive_data(b"")
+    received.append(server.next_event())
+
+    assert [isinstance(event, h11r.Event) for event in received] == [True] * 3
+    assert not isinstance(h11r.NEED_DATA, h11r.Event)
+    assert not isinstance(h11r.NEED_RESPONSE, h11r.Event)
+    assert set(typing.get_args(h11r.Event)) == {
+        h11r.Request,
+        h11r.InformationalResponse,
+        h11r.Response,
+        h11r.Data,
+        h11r.EndOfMessage,
+        h11r.ConnectionClosed,
+        h11r.ProtocolSwitched,
+    }
 
 
 def test_the_waits_are_exported_under_their_own_names() -> None:
@@ -1053,6 +1077,11 @@ def test_headers_behave_like_a_tuple_of_byte_pairs() -> None:
         headers.index((b"Host", b"y"))
     with pytest.raises(ValueError):
         headers.index(pairs[0], 1)
+    # Positional-only, as tuple.index() and tuple.count() are.
+    with pytest.raises(TypeError, match="positional-only arguments passed as keyword"):
+        headers.index(pair=pairs[0])  # type: ignore[call-arg]
+    with pytest.raises(TypeError, match="positional-only arguments passed as keyword"):
+        headers.count(pair=pairs[0])  # type: ignore[call-arg]
     assert not h11r.Headers()
     assert repr(headers) == "Headers([(b'Host', b'x'), (b'Accept', b'*/*')])"
     assert copy.deepcopy(headers) == pickle.loads(pickle.dumps(headers)) == pairs
@@ -1155,6 +1184,20 @@ def test_constants_are_enum_members() -> None:
 def test_a_role_must_be_a_role_member() -> None:
     with pytest.raises(TypeError, match="Role member"):
         h11r.Connection("client")  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("limit", ["max_head_bytes", "max_header_count"])
+def test_a_zero_limit_raises_value_error(limit: str) -> None:
+    with pytest.raises(ValueError, match="non-zero"):
+        h11r.Connection(h11r.Role.SERVER, **{limit: 0})
+
+
+def test_a_header_count_limit_beyond_any_head_parses_the_head() -> None:
+    connection = h11r.Connection(h11r.Role.SERVER, max_header_count=2**63)
+    connection.receive_data(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+    request = connection.next_event()
+    assert isinstance(request, h11r.Request)
+    assert list(request.headers) == [(b"Host", b"x")]
 
 
 @pytest.mark.parametrize("status_code", [-1, 99, 600, 70000, 2**70])

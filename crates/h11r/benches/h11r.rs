@@ -6,7 +6,7 @@
 use criterion::{BatchSize, BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use h11r::Method;
 use h11r::StatusCode;
-use h11r::{Connection, Event, Headers, Limits, NextEvent, Request, Response, Role, State};
+use h11r::{Connection, Event, Headers, NextEvent, Request, Response, Role, State};
 use std::hint::black_box;
 
 const REQUEST: &[u8] = b"GET /items?q=1 HTTP/1.1\r\n\
@@ -53,7 +53,7 @@ fn head_with_fields(count: usize) -> Vec<u8> {
 }
 
 fn receive_head(wire: &[u8]) -> Connection {
-    let mut connection = Connection::new(Role::Server, Limits::default());
+    let mut connection = Connection::new(Role::Server);
     connection.receive_data(black_box(wire)).unwrap();
     black_box(connection.next_event().unwrap());
     black_box(connection.next_event().unwrap());
@@ -61,7 +61,7 @@ fn receive_head(wire: &[u8]) -> Connection {
 }
 
 fn receive_body(wire: &[u8]) -> Connection {
-    let mut connection = Connection::new(Role::Server, Limits::default());
+    let mut connection = Connection::new(Role::Server);
     connection.receive_data(black_box(wire)).unwrap();
     black_box(connection.next_event().unwrap());
     black_box(connection.next_event().unwrap());
@@ -70,7 +70,7 @@ fn receive_body(wire: &[u8]) -> Connection {
 }
 
 fn receive_fragmented(wire: &[u8], size: usize) -> Connection {
-    let mut connection = Connection::new(Role::Server, Limits::default());
+    let mut connection = Connection::new(Role::Server);
     for part in wire.chunks(size) {
         connection.receive_data(black_box(part)).unwrap();
         loop {
@@ -95,7 +95,7 @@ fn reusable_cycle(connection: &mut Connection, reply: &Response) {
 }
 
 fn client_with_fixed_body() -> Connection {
-    let mut connection = Connection::new(Role::Client, Limits::default());
+    let mut connection = Connection::new(Role::Client);
     connection
         .send_request(Request::new(
             Method::POST,
@@ -107,7 +107,7 @@ fn client_with_fixed_body() -> Connection {
 }
 
 fn server_awaiting_response() -> Connection {
-    let mut connection = Connection::new(Role::Server, Limits::default());
+    let mut connection = Connection::new(Role::Server);
     connection.receive_data(REQUEST).unwrap();
     connection.next_event().unwrap();
     connection.next_event().unwrap();
@@ -115,7 +115,7 @@ fn server_awaiting_response() -> Connection {
 }
 
 fn server_exchange(reply: &Response) -> [Vec<u8>; 3] {
-    let mut connection = Connection::new(Role::Server, Limits::default());
+    let mut connection = Connection::new(Role::Server);
     connection.receive_data(black_box(REQUEST)).unwrap();
     black_box(connection.next_event().unwrap());
     black_box(connection.next_event().unwrap());
@@ -127,7 +127,7 @@ fn server_exchange(reply: &Response) -> [Vec<u8>; 3] {
 }
 
 fn check_workloads() {
-    let mut connection = Connection::new(Role::Server, Limits::default());
+    let mut connection = Connection::new(Role::Server);
     connection.receive_data(REQUEST).unwrap();
     let NextEvent::Event(Event::Request(request)) = connection.next_event().unwrap() else {
         panic!("expected request event")
@@ -140,7 +140,7 @@ fn check_workloads() {
     ));
 
     for wire in [&fixed_wire(), &chunked_wire()] {
-        let mut connection = Connection::new(Role::Server, Limits::default());
+        let mut connection = Connection::new(Role::Server);
         connection.receive_data(wire).unwrap();
         assert!(matches!(
             connection.next_event().unwrap(),
@@ -157,7 +157,7 @@ fn check_workloads() {
     }
 
     for size in [1, 32] {
-        let mut connection = Connection::new(Role::Server, Limits::default());
+        let mut connection = Connection::new(Role::Server);
         let (mut requests, mut ends) = (0, 0);
         for part in REQUEST.chunks(size) {
             connection.receive_data(part).unwrap();
@@ -177,7 +177,7 @@ fn check_workloads() {
     }
 
     let no_content = response(204, Headers::new());
-    let mut reusable = Connection::new(Role::Server, Limits::default());
+    let mut reusable = Connection::new(Role::Server);
     reusable_cycle(&mut reusable, &no_content);
     assert_eq!(
         (reusable.local_state(), reusable.peer_state()),
@@ -197,10 +197,9 @@ fn check_workloads() {
 
     let mut copy = client_with_fixed_body();
     assert_eq!(copy.send_data(LARGE_BODY).unwrap(), LARGE_BODY);
-    let mut parts = client_with_fixed_body();
-    let parts = parts.send_data_parts(LARGE_BODY).unwrap();
-    assert!(parts.prefix.is_empty() && parts.suffix.is_empty());
-    assert_eq!(parts.data, LARGE_BODY);
+    let mut framed = client_with_fixed_body();
+    let framing = framed.send_data_framing(LARGE_BODY.len()).unwrap();
+    assert!(framing.prefix.is_empty() && framing.suffix.is_empty());
 }
 
 fn benchmarks(c: &mut Criterion) {
@@ -226,7 +225,7 @@ fn benchmarks(c: &mut Criterion) {
     receive.finish();
 
     c.bench_function("common/reusable_server_cycle", |b| {
-        let mut connection = Connection::new(Role::Server, Limits::default());
+        let mut connection = Connection::new(Role::Server);
         b.iter(|| reusable_cycle(&mut connection, &no_content));
     });
     c.bench_function("common/fresh_server_exchange_1k", |b| {
@@ -236,7 +235,7 @@ fn benchmarks(c: &mut Criterion) {
     let mut body = c.benchmark_group("common/send_body_64k");
     body.throughput(Throughput::Bytes(LARGE_BODY.len() as u64));
     // The connection is dropped outside the timing, which would otherwise
-    // dominate the few nanoseconds `parts` takes.
+    // dominate the few nanoseconds `framing` takes.
     body.bench_function("copy", |b| {
         b.iter_batched_ref(
             client_with_fixed_body,
@@ -244,10 +243,16 @@ fn benchmarks(c: &mut Criterion) {
             BatchSize::SmallInput,
         )
     });
-    body.bench_function("parts", |b| {
+    body.bench_function("framing", |b| {
         b.iter_batched_ref(
             client_with_fixed_body,
-            |connection| black_box(connection.send_data_parts(black_box(LARGE_BODY)).unwrap()),
+            |connection| {
+                black_box(
+                    connection
+                        .send_data_framing(black_box(LARGE_BODY.len()))
+                        .unwrap(),
+                )
+            },
             BatchSize::SmallInput,
         )
     });
