@@ -94,7 +94,8 @@ Codecov fails a pull request that lowers the total by more than one point.
   and handoff belong here only where HTTP/1.1 requires the connection
   boundary; the next protocol belongs to the caller.
 - The Python package is the product and the Rust crate serves it: a Rust API
-  change must still let the binding express `_core.pyi`.
+  change must still let the binding express `_core.pyi`. Public API grows
+  only for a caller who needs it, in both languages.
 - The Rust core owns connection state, framing, parsing (heads through
   httparse) and validation, without PyO3 or I/O. The binding owns the Python
   objects, event and error translation, buffer handling, stubs and packaging;
@@ -116,15 +117,13 @@ Codecov fails a pull request that lowers the total by more than one point.
   is read, since another thread may mutate it. Event and value classes are
   `frozen`.
 - Python docstrings live in `crates/h11r-python/python/h11r/_core.pyi` and
-  state what a method returns, raises and owns; stubtest checks the stub
-  against the built extension. A `///` comment on a `#[pyclass]`,
-  `#[pymethods]` item or exception becomes the runtime `__doc__`, so the
-  binding keeps Rust-only notes in `//` comments.
+  state what a method returns, raises and owns. A `///` comment on a
+  `#[pyclass]`, `#[pymethods]` item or exception becomes the runtime
+  `__doc__`, so the binding keeps Rust-only notes in `//` comments. mypy's
+  stubtest checks the stub against the built extension; ty is the type
+  checker, and mypy is installed only for stubtest.
 - Platform-specific code builds and runs only where it is implemented, is
   verified on that platform, and its tests skip elsewhere with a reason.
-- Decide whether a defect is a local slip or a symptom of a structural
-  problem (a duplicated rule, state spread across flags, a value stored at the
-  wrong scope); fix a structural one once at its root.
 - Before 1.0, make a breaking change in either language when it buys
   correctness, speed or a cleaner API, and record it in CHANGELOG.md; a wrong
   design is replaced, not kept beside its replacement.
