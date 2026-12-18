@@ -195,8 +195,8 @@ are the other Sans-I/O protocol libraries for Python in this family.
 
 ## Contributing
 
-See [CONTRIBUTING.md][contributing-guide] for development, testing, and release
-guidance.
+See [CONTRIBUTING.md][contributing-guide] for development and testing, and
+[RELEASING.md][releasing-guide] for releases.
 
 ## License
 
@@ -210,4 +210,5 @@ MIT
 [python-api]: https://h11r.readthedocs.io/reference/
 [h11]: https://h11.readthedocs.io/
 [contributing-guide]: https://github.com/cnzakii/h11r/blob/main/CONTRIBUTING.md
+[releasing-guide]: https://github.com/cnzakii/h11r/blob/main/RELEASING.md
 [rust-api]: https://docs.rs/h11r
